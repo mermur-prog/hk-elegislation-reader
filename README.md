@@ -27,7 +27,7 @@ python3 scripts/upgrade_scoped_definitions.py
 rm -rf .cache
 ```
 
-## Data Source, Disclaimer & License · 資料來源、免責聲明及授權
+## Data Source, Disclaimer & License · 資料來源、免責聲明及授權 
 
 - Legislation data is sourced from the Hong Kong e-Legislation dataset published by the Department of Justice via [DATA.GOV.HK](https://data.gov.hk/tc-data/dataset/hk-doj-hkel-legislation-current). Intellectual property rights in the legislation data remain with the Government of the Hong Kong Special Administrative Region.
 - This reader is provided for reference only and does not constitute legal advice. For official and verified legal texts, refer to [Hong Kong e-Legislation](https://www.elegislation.gov.hk/).
