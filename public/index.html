@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="獨立開發的香港法例互動閱讀器，提供全港 3,174 章中英文條文、灰色虛線法定釋義側邊欄及交叉引用預覽。">
+  <title>香港法例互動閱讀器 · Hong Kong e-Legislation Reader</title>
+  <link rel="stylesheet" href="reader.css?v=1">
+  <script defer src="catalogue-data.js"></script>
+  <script defer src="titles.js"></script>
+  <script defer src="chapters/manifest.js"></script>
+  <script defer src="reader.js?v=3"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <button id="home-btn" class="brand-btn" title="返回全港法例索引">
+        <span class="brand-title">香港法例互動閱讀器</span>
+        <span class="brand-sub">Hong Kong e-Legislation · 釋義與交叉引用</span>
+      </button>
+    </div>
+
+    <div class="topbar-right">
+      <button id="back-to-index" class="nav-pill hidden">← 返回法例索引</button>
+      <div id="lang-switch" class="lang-switch" aria-label="語言顯示">
+        <button class="lang-btn active" data-lang="both">雙語</button>
+        <button class="lang-btn" data-lang="tc">中文</button>
+        <button class="lang-btn" data-lang="en">EN</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- VIEW 1: Full Hong Kong Legislation & Subsidiary Legislation Index -->
+  <main id="view-index" class="index-page">
+    <section class="index-hero">
+      <div class="index-hero-head">
+        <div>
+          <h1 id="index-title">香港法例及附屬法例索引</h1>
+          <p id="index-desc" class="index-desc"></p>
+        </div>
+        <div id="index-count" class="index-count"></div>
+      </div>
+
+      <div class="index-controls">
+        <input id="index-search" class="search-input" type="search" placeholder="搜尋章號、中文或英文法例名稱（例如：57、僱傭、公司、622、最低工資、領養）...">
+      </div>
+    </section>
+
+    <section id="index-list" class="index-list" aria-label="法例索引清單"></section>
+  </main>
+
+  <!-- VIEW 2: Clean Full-Text Reader + Resizable Definition & Cross-Reference Sidebar -->
+  <div id="view-reader" class="reader-layout hidden">
+    <main class="reader-main" id="reader-main"></main>
+
+    <aside class="right-pane" id="right-pane" aria-label="釋義及交叉引用側邊欄">
+      <div id="sidebar-resizer" class="sidebar-resizer" title="左右拖拉以調整側邊欄闊度" aria-label="調整側邊欄闊度"></div>
+      <div class="sidebar-head">
+        <h2>釋義及交叉引用側邊欄</h2>
+        <button id="clear-sidebar" class="clear-btn">清空</button>
+      </div>
+      <div id="sidebar-body" class="sidebar-body"></div>
+    </aside>
+  </div>
+
+  <footer class="site-footer" aria-label="資料來源與免責聲明">
+    <div class="site-footer-inner">
+      <p>
+        <strong>資料來源及免責聲明：</strong>本網站為獨立開發之非官方閱讀工具，僅供參考，<strong>不構成任何法律意見</strong>。香港法例文本來自香港特別行政區政府律政司《電子版香港法例》，經
+        <a href="https://data.gov.hk/tc-data/dataset/hk-doj-hkel-legislation-current" target="_blank" rel="noopener">DATA.GOV.HK</a>
+        提供（快照日期：2026-12-07）；香港特別行政區政府保留相關資料的知識產權。正式法律用途請以
+        <a href="https://www.elegislation.gov.hk/" target="_blank" rel="noopener">電子版香港法例（elegislation.gov.hk）</a>經核證文本為準。
+      </p>
+      <p class="footer-en">
+        <strong>Attribution &amp; Disclaimer:</strong> Unofficial independent reader for reference only; does not constitute legal advice. Legislation data sourced from the Department of Justice, HKSAR Government via
+        <a href="https://data.gov.hk/en-data/dataset/hk-doj-hkel-legislation-current" target="_blank" rel="noopener">DATA.GOV.HK</a>
+        (snapshot: 2026-12-07). The HKSAR Government retains intellectual property rights in the source data. Always verify against official verified copies on
+        <a href="https://www.elegislation.gov.hk/" target="_blank" rel="noopener">Hong Kong e-Legislation</a>.
+      </p>
+    </div>
+  </footer>
+</body>
+</html>

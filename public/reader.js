@@ -1,0 +1,1151 @@
+(() => {
+  "use strict";
+
+  const CAT = window.HK_CATALOGUE || { rows: [] };
+  const TITLES = window.HK_TITLES || {};
+  const FULL_CHAPTERS = window.HK_FULL_CHAPTERS || {};
+
+  // Index ALL 3,174 Hong Kong ordinances & subsidiary legislation
+  const allRecords = [];
+  const byCap = new Map();
+  const childrenByParent = new Map();
+
+  for (const row of (CAT.rows || [])) {
+    const [cap, kind, parent, version, , , status] = row;
+    const t = TITLES[cap] || ["", ""];
+    const rec = {
+      cap,
+      kind, // 'O' or 'S'
+      parent: parent || cap,
+      version: version || "",
+      status: status || "",
+      en: t[0] || `Cap. ${cap}`,
+      tc: t[1] || `第 ${cap} 章`,
+    };
+    allRecords.push(rec);
+    byCap.set(cap, rec);
+    if (!childrenByParent.has(rec.parent)) childrenByParent.set(rec.parent, []);
+    childrenByParent.get(rec.parent).push(rec);
+  }
+
+  // Dynamic cache for all 99 full official chapters: cap -> { data, matcherEn, matcherTc, enLookup, tcLookup }
+  const chapterCache = new Map();
+  const loadingChapters = new Set();
+
+  function escapeRegex(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function compileChapterEntry(data) {
+    // Map each section ID to its containing Division and Subdivision for strict scope resolution
+    const secToDiv = new Map();
+    const secToSubdiv = new Map();
+    for (const [uid, u] of Object.entries(data.units || {})) {
+      for (const sid of (u.sections || [])) {
+        if (u.kind === "division") secToDiv.set(sid, uid);
+        else if (u.kind === "subdivision") secToSubdiv.set(sid, uid);
+      }
+    }
+
+    // Group ALL definitions (across all scopes) by English term and Traditional Chinese term
+    const enLookup = new Map(); // lower_en -> Array<def>
+    const tcLookup = new Map(); // tc -> Array<def>
+    const enTerms = [];
+    const tcTerms = [];
+    for (const def of Object.values(data.definitions || {})) {
+      if (def.en && def.en.length >= 4) {
+        const key = def.en.toLowerCase();
+        if (!enLookup.has(key)) {
+          enLookup.set(key, []);
+          enTerms.push(def.en);
+        }
+        enLookup.get(key).push(def);
+      }
+      if (def.tc && def.tc.length >= 2) {
+        if (!tcLookup.has(def.tc)) {
+          tcLookup.set(def.tc, []);
+          tcTerms.push(def.tc);
+        }
+        tcLookup.get(def.tc).push(def);
+      }
+    }
+    enTerms.sort((a, b) => b.length - a.length);
+    tcTerms.sort((a, b) => b.length - a.length);
+    return {
+      data,
+      secToDiv,
+      secToSubdiv,
+      enLookup,
+      tcLookup,
+      matcherEn: enTerms.length ? new RegExp(`\\b(${enTerms.map(escapeRegex).join("|")})\\b`, "gi") : null,
+      matcherTc: tcTerms.length ? new RegExp(`(${tcTerms.map(escapeRegex).join("|")})`, "g") : null,
+    };
+  }
+
+  function resolveBestDefinition(candidates, cap, entry, secId) {
+    if (!candidates || !candidates.length) return null;
+    const secObj = secId && entry.data.sections && entry.data.sections[secId];
+    const partId = secObj ? (secObj.part || "") : "";
+    const divId = secId ? (entry.secToDiv.get(secId) || "") : "";
+    const subdivId = secId ? (entry.secToSubdiv.get(secId) || "") : "";
+
+    let best = null;
+    let bestRank = 999;
+
+    for (const d of candidates) {
+      let rank = 999;
+      const sc = d.scope || "ordinance";
+      const scId = d.scope_id || "";
+      if (d.cap === cap) {
+        if (sc === "section") {
+          if (secId && scId === secId) rank = 1;
+        } else if (sc === "subdivision") {
+          if (subdivId && scId === subdivId) rank = 2;
+        } else if (sc === "division") {
+          if (divId && scId === divId) rank = 3;
+        } else if (sc === "part" || sc === "schedule") {
+          if (partId && scId === partId) rank = 4;
+        } else {
+          // Ordinance-wide general interpretation
+          rank = 5;
+        }
+      } else if (d.cap !== "1") {
+        // Inherited from Principal Ordinance for subsidiary legislation
+        if (sc === "ordinance") rank = 6;
+      } else {
+        // Cap. 1 universal interpretation
+        if (sc === "ordinance") rank = 7;
+      }
+      if (rank < bestRank) {
+        bestRank = rank;
+        best = d;
+      }
+    }
+    return best;
+  }
+
+  async function ensureChapter(cap) {
+    if (chapterCache.has(cap)) return chapterCache.get(cap);
+    if (!FULL_CHAPTERS[cap]) return null;
+    loadingChapters.add(cap);
+    const res = await fetch(`chapters/${encodeURIComponent(cap)}.json`, { cache: "no-store" });
+    const data = await res.json();
+    const entry = compileChapterEntry(data);
+    chapterCache.set(cap, entry);
+    loadingChapters.delete(cap);
+    return entry;
+  }
+
+  // App state
+  const state = {
+    view: "index", // 'index' | 'reader'
+    query: "",
+    pageSize: 80,
+    expandedSubs: new Set(), // parent cap IDs whose sub-legislation drawer is expanded
+    lang: "both",  // 'both' | 'tc' | 'en'
+    currentCap: null,
+    currentPartIdx: 0,
+    secSearch: "",
+    focusTarget: null, // { secId, tc, en } — stays highlighted until next click on main pane
+    sidebarSectionKey: null, // e.g. "622:s619" — auto-clears only when switching sections
+    sidebarStack: [],
+  };
+
+  function compareCap(a, b) {
+    const parse = (c) => {
+      const m = String(c).match(/^([A-Za-z]*)(\d+)(.*)$/);
+      if (!m) return [1, "", 999999, String(c)];
+      return [m[1] ? 1 : 0, m[1], Number(m[2]), m[3]];
+    };
+    const pa = parse(a), pb = parse(b);
+    for (let i = 0; i < 4; i++) {
+      if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+    }
+    return 0;
+  }
+
+  function esc(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function getDefinitionById(id, preferredCap = state.currentCap) {
+    if (preferredCap && chapterCache.has(preferredCap)) {
+      const defs = chapterCache.get(preferredCap).data.definitions;
+      if (defs && defs[id]) return defs[id];
+    }
+    for (const entry of chapterCache.values()) {
+      if (entry.data.definitions && entry.data.definitions[id]) {
+        return entry.data.definitions[id];
+      }
+    }
+    return null;
+  }
+
+  function highlightDefinedTermsInPlain(escapedSegment, lang, cap, excludeTermId = null, secId = null) {
+    const entry = chapterCache.get(cap);
+    if (!entry) return escapedSegment;
+    const matcher = lang === "tc" ? entry.matcherTc : entry.matcherEn;
+    if (!matcher) return escapedSegment;
+    return escapedSegment.replace(matcher, (match) => {
+      const candidates = lang === "tc" ? entry.tcLookup.get(match) : entry.enLookup.get(match.toLowerCase());
+      const def = resolveBestDefinition(candidates, cap, entry, secId);
+      if (!def || def.id === excludeTermId) return match;
+      const id = def.id;
+      const isCross = def.cap !== cap;
+      const isActive = state.sidebarStack.some(x => x.type === "term" && x.id === id);
+      const cls = `def-term${isCross ? " cross-cap" : ""}${isActive ? " active-term" : ""}`;
+      const scopeHint = def.scope && def.scope !== "ordinance" ? ` · ${def.scope} 適用` : "";
+      const tip = `定義出處：Cap. ${def.cap} ${def.sec}${scopeHint}（點擊於側邊欄展開）`;
+      return `<span class="${cls}" data-term-id="${esc(id)}" data-term-cap="${esc(cap)}" title="${esc(tip)}" tabindex="0" role="button">${match}</span>`;
+    });
+  }
+
+  function formatChapterText(raw, lang, cap, excludeTermId = null, secId = null) {
+    const escaped = esc(raw);
+    const parts = escaped.split(/(\[\[ref:[^|\]]+\|[^\]]+\]\])/g);
+    return parts.map(seg => {
+      const m = seg.match(/^\[\[ref:([^|\]]+)\|([^\]]+)\]\]$/);
+      if (m) {
+        return `<span class="xref-link" data-ref-key="${m[1]}" title="點擊於側邊欄預覽此引用" tabindex="0" role="button">${m[2]}</span>`;
+      }
+      return highlightDefinedTermsInPlain(seg, lang, cap, excludeTermId, secId);
+    }).join("");
+  }
+
+  // ==================== VIEW 1: LEGISLATION INDEX ====================
+  function renderIndex() {
+    const q = state.query.trim().toLowerCase();
+    const listEl = document.getElementById("index-list");
+    const countEl = document.getElementById("index-count");
+
+    const matchesText = (r) => {
+      if (!q) return true;
+      return (
+        r.cap.toLowerCase().includes(q) ||
+        r.tc.toLowerCase().includes(q) ||
+        r.en.toLowerCase().includes(q)
+      );
+    };
+
+    const groups = [];
+    const seenParent = new Set();
+
+    for (const r of allRecords) {
+      const pKey = r.parent;
+      if (seenParent.has(pKey)) continue;
+      const family = childrenByParent.get(pKey) || [r];
+      const principal = family.find(x => x.cap === pKey) || family[0];
+      const subs = family.filter(x => x.cap !== principal.cap).sort((a, b) => compareCap(a.cap, b.cap));
+
+      const pMatch = matchesText(principal);
+      const matchingSubs = subs.filter(matchesText);
+
+      if (pMatch || matchingSubs.length > 0) {
+        seenParent.add(pKey);
+        groups.push({
+          principal,
+          subs: q && !pMatch ? matchingSubs : subs,
+          autoOpenSubs: !!(q && matchingSubs.length > 0),
+        });
+      }
+    }
+
+    // Strict numeric chapter order: Cap. 1, Cap. 2, Cap. 3, Cap. 4, ...
+    groups.sort((a, b) => compareCap(a.principal.cap, b.principal.cap));
+
+    // Sync Index hero copy & search placeholder with selected language (both / tc / en)
+    const titleEl = document.getElementById("index-title");
+    const descEl = document.getElementById("index-desc");
+    const searchEl = document.getElementById("index-search");
+    const backBtn = document.getElementById("back-to-index");
+    if (backBtn) {
+      backBtn.textContent = state.lang === "en" ? "← Back to Index" : "← 返回法例索引";
+    }
+    if (titleEl && descEl && searchEl) {
+      if (state.lang === "en") {
+        titleEl.textContent = "Index of Hong Kong Legislation";
+        descEl.innerHTML = "Covers all <strong>3,174</strong> principal ordinances and subsidiary legislation. Search or select any chapter to read full statutory text with the interactive definition and cross-reference sidebar.";
+        searchEl.placeholder = "Search Cap. number or title (e.g. 57, Employment, 622, Companies, 571)...";
+      } else if (state.lang === "tc") {
+        titleEl.textContent = "香港法例及附屬法例索引";
+        descEl.innerHTML = "涵蓋全港 <strong>3,174</strong> 項主體條例及附屬法例。搜尋或點選任何法例即可進入條文閱讀器，並使用灰色虛線釋義及交叉引用側邊欄。";
+        searchEl.placeholder = "搜尋章號或法例名稱（例如：57、僱傭、公司、622、證券、銀行）...";
+      } else {
+        titleEl.innerHTML = `香港法例及附屬法例索引<span style="display:block;font-size:13.5px;font-weight:500;color:var(--muted);margin-top:3px;font-family:var(--font-sans);">Index of Hong Kong Legislation</span>`;
+        descEl.innerHTML = "涵蓋全港 <strong>3,174</strong> 項主體條例及附屬法例，點選任何法例即可查閱雙語全文、釋義及交叉引用。<br><span style=\"font-size:12px;color:#647478;\">All 3,174 Hong Kong ordinances &amp; subsidiary legislation with interactive definitions and cross-references.</span>";
+        searchEl.placeholder = "搜尋章號／中英文法例名稱 · Search Cap. or title (e.g. 57, Companies, 622)...";
+      }
+    }
+
+    countEl.textContent = state.lang === "en"
+      ? `${groups.length.toLocaleString()} Ordinances · ${allRecords.length.toLocaleString()} Chapters`
+      : `主體條例：${groups.length.toLocaleString()} 項 · 共 ${allRecords.length.toLocaleString()} 章`;
+
+    const visibleGroups = groups.slice(0, state.pageSize);
+    if (!visibleGroups.length) {
+      listEl.innerHTML = `<div class="notice-card"><p>${state.lang === "en"
+        ? `No legislation matched "${esc(state.query)}". Try another Cap. number or keyword.`
+        : `找不到符合「${esc(state.query)}」的法例，請嘗試其他章號或關鍵字。`}</p></div>`;
+      return;
+    }
+
+    const renderTitles = (rec) => {
+      if (state.lang === "en") return `<div class="cap-tc">${esc(rec.en)}</div>`;
+      if (state.lang === "tc") return `<div class="cap-tc">${esc(rec.tc)}</div>`;
+      return `<div class="cap-tc">${esc(rec.tc)}</div><div class="cap-en">${esc(rec.en)}</div>`;
+    };
+
+    const rowsHtml = visibleGroups.map(({ principal: p, subs, autoOpenSubs }) => {
+      const isOpen = autoOpenSubs || state.expandedSubs.has(p.cap);
+      const subBtnText = state.lang === "en"
+        ? `${isOpen ? "▾" : "▸"} ${subs.length} Sub-leg.`
+        : `${isOpen ? "▾" : "▸"} ${subs.length} 項附屬法例`;
+      return `
+        <div class="cap-group">
+          <div class="cap-row-wrap">
+            <button class="cap-row" data-open-cap="${esc(p.cap)}">
+              <span class="cap-num">Cap. ${esc(p.cap)}</span>
+              <div class="cap-titles">${renderTitles(p)}</div>
+            </button>
+            <div class="cap-badges">
+              ${subs.length ? `<button class="sub-toggle-btn ${isOpen ? "open" : ""}" data-toggle-subs="${esc(p.cap)}" aria-expanded="${isOpen}">${subBtnText}</button>` : ""}
+            </div>
+          </div>
+          ${subs.length && isOpen ? `
+            <div class="sub-list">
+              ${subs.map(s => `
+                <button class="sub-row" data-open-cap="${esc(s.cap)}">
+                  <span class="cap-num">↳ Cap. ${esc(s.cap)}</span>
+                  <div class="cap-titles">${renderTitles(s)}</div>
+                  <div class="cap-badges">
+                    <span class="badge">${state.lang === "en" ? "Subsidiary" : "附屬法例"}</span>
+                  </div>
+                </button>
+              `).join("")}
+            </div>
+          ` : ""}
+        </div>
+      `;
+    }).join("");
+
+    const moreBtn = groups.length > state.pageSize
+      ? `<div class="load-more-wrap"><button id="load-more-btn" class="load-more-btn">${state.lang === "en"
+          ? `Show more ordinances (${(groups.length - state.pageSize).toLocaleString()} remaining)`
+          : `顯示更多條例（尚餘 ${(groups.length - state.pageSize).toLocaleString()} 項）`}</button></div>`
+      : "";
+
+    listEl.innerHTML = `<div class="index-sheet">${rowsHtml}</div>${moreBtn}`;
+  }
+
+  // ==================== HKLII HANGING-INDENT CLAUSE RENDERER ====================
+  function lineMatchesFocus(line, term, lang) {
+    if (!term) return false;
+    const trimmed = line.trim();
+    const lowLine = trimmed.toLowerCase();
+    const lowTerm = term.toLowerCase();
+    if (lang === "tc") {
+      return trimmed.startsWith(`• ${term}`) || trimmed.startsWith(`${term} `) || trimmed.startsWith(`${term}(`) || trimmed.startsWith(`${term}（`);
+    }
+    return lowLine.startsWith(`• ${lowTerm}`) || lowLine.startsWith(`${lowTerm} `) || lowLine.startsWith(`${lowTerm}(`) || lowLine.startsWith(`${lowTerm},`);
+  }
+
+  function classifyClauseLine(rawLine) {
+    const leadingSpaces = (rawLine.match(/^ */) || [""])[0].length;
+    const trimmed = rawLine.trim();
+    if (!trimmed) return null;
+
+    // Official HKeL bracketed omission / repeal / not-yet-in-operation annotations
+    if (/^\((?:Repealed|Omitted|Not yet in operation|Adaptation|由.+廢除|已略去|已失時效|尚未實施|具追溯力)/i.test(trimmed)) {
+      return { cls: "status-note", marker: "", body: trimmed };
+    }
+
+    if (trimmed.startsWith("• ")) {
+      return { cls: "lvl-bullet", marker: "•", body: trimmed.slice(2) };
+    }
+    let m = trimmed.match(/^(\([0-9]+[A-Za-z]*\))\s*(.*)$/);
+    if (m) return { cls: "has-marker lvl-1", marker: m[1], body: m[2] };
+
+    m = trimmed.match(/^(\((?:i{1,3}|iv|v|vi{0,3}|ix|x|xi{0,3})\))\s*(.*)$/);
+    if (m && (leadingSpaces >= 4 || m[1].length >= 4)) {
+      return { cls: "has-marker lvl-3", marker: m[1], body: m[2] };
+    }
+
+    m = trimmed.match(/^(\([a-z]{1,2}\))\s*(.*)$/);
+    if (m) return { cls: "has-marker lvl-2", marker: m[1], body: m[2] };
+
+    m = trimmed.match(/^(\([A-Z]{1,2}\))\s*(.*)$/);
+    if (m) return { cls: "has-marker lvl-4", marker: m[1], body: m[2] };
+
+    if (leadingSpaces >= 6) return { cls: "lvl-3", marker: "", body: trimmed };
+    if (leadingSpaces >= 4) return { cls: "lvl-2", marker: "", body: trimmed };
+    if (leadingSpaces >= 2) return { cls: "lvl-1", marker: "", body: trimmed };
+    return { cls: "", marker: "", body: trimmed };
+  }
+
+  function renderClauseLines(raw, lang, cap, secId, formatter) {
+    const lines = String(raw || "").split("\n");
+    const ft = state.focusTarget && state.focusTarget.secId === secId ? state.focusTarget : null;
+    const term = ft ? (lang === "tc" ? ft.tc : ft.en) : "";
+    let matchedIdx = -1;
+    if (term) {
+      matchedIdx = lines.findIndex(l => lineMatchesFocus(l, term, lang));
+      if (matchedIdx === -1) {
+        const low = term.toLowerCase();
+        matchedIdx = lines.findIndex(l => l.toLowerCase().includes(low));
+      }
+    }
+    return lines.map((line, idx) => {
+      const parsed = classifyClauseLine(line);
+      if (!parsed) return "";
+      const focusCls = idx === matchedIdx ? " clause-focus" : "";
+      const fullCls = `clause-line ${parsed.cls}${focusCls}`.trim();
+      if (parsed.marker) {
+        return `<div class="${fullCls}"><span class="clause-marker">${esc(parsed.marker)}</span><span class="clause-text">${formatter(parsed.body)}</span></div>`;
+      }
+      return `<div class="${fullCls}"><span class="clause-text">${formatter(parsed.body)}</span></div>`;
+    }).join("");
+  }
+
+  function formatSectionRange(part, sectionsMap, lang) {
+    if (!part || !part.sections || !part.sections.length) return "";
+    const first = sectionsMap[part.sections[0]];
+    const last = sectionsMap[part.sections[part.sections.length - 1]];
+    const n1 = first ? first.num.replace(/\.$/, "") : "";
+    const n2 = last ? last.num.replace(/\.$/, "") : "";
+    if (!n1 || n1 === "全文") return "";
+    if (n1 === n2) {
+      return lang === "en" ? `Section ${n1}` : `第 ${n1} 條`;
+    }
+    return lang === "en" ? `Sections ${n1}–${n2}` : `第 ${n1}–${n2} 條`;
+  }
+
+  // ==================== VIEW 2: FULL-TEXT READER + SIDEBAR ====================
+  function renderFullOfficialChapter(main, cap) {
+    const entry = chapterCache.get(cap);
+    if (loadingChapters.has(cap) || !entry) {
+      const rec = byCap.get(cap);
+      main.innerHTML = `<div class="notice-card"><h3>正在載入 Cap. ${esc(cap)} ${rec ? esc(rec.tc) : ""} 完整官方原文...</h3></div>`;
+      return;
+    }
+
+    const ch = entry.data;
+    const parts = ch.parts || [];
+    const part = parts[state.currentPartIdx] || parts[0];
+    const sq = state.secSearch.trim().toLowerCase();
+    const totalDefs = Object.keys(ch.definitions || {}).length;
+
+    let visibleSecIds = part ? part.sections : [];
+    if (sq) {
+      visibleSecIds = Object.values(ch.sections)
+        .filter(s =>
+          s.num.toLowerCase().includes(sq) ||
+          s.id.toLowerCase() === `s${sq}` ||
+          s.heading_tc.toLowerCase().includes(sq) ||
+          s.heading_en.toLowerCase().includes(sq)
+        )
+        .slice(0, 40)
+        .map(s => s.id);
+    }
+
+    const kindBadge = ch.kind === "S"
+      ? `附屬法例（主體 Cap. ${ch.parent}）`
+      : "主體條例";
+
+    // Build subsidiary legislation dropdown inside the Ordinance header
+    const family = (childrenByParent.get(ch.parent) || []).filter(x => x.cap !== ch.parent).sort((a, b) => compareCap(a.cap, b.cap));
+    const sublegDropdown = family.length ? `
+      <select id="subleg-select" class="subleg-select" aria-label="附屬法例清單">
+        <option value="">附屬法例（${family.length} 項）▾</option>
+        ${ch.kind === "S" ? `<option value="${esc(ch.parent)}">↑ 返回主體條例 Cap. ${esc(ch.parent)}</option>` : ""}
+        ${family.map(s => `<option value="${esc(s.cap)}" ${s.cap === ch.cap ? "selected" : ""}>Cap. ${esc(s.cap)} ${esc(state.lang === "en" ? s.en : s.tc)}</option>`).join("")}
+      </select>
+    ` : "";
+
+    const headerHtml = `
+      <div class="ord-header">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:4px;">
+          <span class="cap-pill" style="margin-bottom:0;">Cap. ${esc(ch.cap)} · ${esc(kindBadge)}（版本 ${esc(ch.version)} · ${totalDefs} 個釋義）</span>
+          ${sublegDropdown}
+        </div>
+        <h1>${esc(state.lang === "en" ? ch.title_en : ch.title_tc)}</h1>
+        ${state.lang === "both" ? `<div class="en-title">${esc(ch.title_en)}</div>` : ""}
+        <div class="hint-bar">
+          <span><span class="def-term" style="pointer-events:none;">灰色虛線</span>＝已定義詞語</span>
+          <span><span class="def-term cross-cap" style="pointer-events:none;">灰色虛線↗</span>＝跨條例定義（主體條例／Cap. 1）</span>
+          <span><span class="xref-link" style="pointer-events:none;">藍色標籤</span>＝條文／部／跨法例交叉引用</span>
+        </div>
+      </div>
+
+      <div class="part-toolbar">
+        ${parts.length > 1 ? `
+          <select id="part-select" class="part-select" aria-label="選擇部或附表">
+            ${parts.map((p, idx) => {
+              const rTc = formatSectionRange(p, ch.sections, "tc");
+              const rEn = formatSectionRange(p, ch.sections, "en");
+              const optText = state.lang === "en"
+                ? `${p.num_en} ${p.heading_en}${rEn ? ` (${rEn})` : ""}`
+                : state.lang === "tc"
+                  ? `${p.num_tc} ${p.heading_tc}${rTc ? `（${rTc}）` : ""}`
+                  : `${p.num_tc} ${p.heading_tc}${rTc ? `（${rTc}）` : ""} · ${p.num_en}${rEn ? ` (${rEn})` : ""}`;
+              return `<option value="${idx}" ${idx === state.currentPartIdx ? "selected" : ""}>${esc(optText)}</option>`;
+            }).join("")}
+          </select>
+        ` : `<div style="flex:1;font-size:13.5px;font-weight:600;color:var(--teal);">${part ? `${esc(state.lang === "en" ? part.num_en : part.num_tc)}（${esc(formatSectionRange(part, ch.sections, state.lang === "en" ? "en" : "tc"))}）` : ""}</div>`}
+        <input id="sec-jump-input" class="sec-jump-input" type="search" value="${esc(state.secSearch)}" placeholder="跳至條文（如 2、16、619）...">
+        ${parts.length > 1 ? `
+          <div class="part-nav-btns">
+            <button class="part-nav-btn" id="prev-part" ${state.currentPartIdx <= 0 ? "disabled" : ""}>← 上一部</button>
+            <button class="part-nav-btn" id="next-part" ${state.currentPartIdx >= parts.length - 1 ? "disabled" : ""}>下一部 →</button>
+          </div>
+        ` : ""}
+      </div>
+    `;
+
+    const gridClass = state.lang === "both" ? "sec-body-grid" : "sec-body-grid single";
+    const rTc = part ? formatSectionRange(part, ch.sections, "tc") : "";
+    const rEn = part ? formatSectionRange(part, ch.sections, "en") : "";
+    const partBanner = !sq && part ? `
+      <div class="statute-part-banner">
+        <div class="statute-part-num">${state.lang === "en"
+          ? `${esc(part.num_en)}${rEn ? ` (${esc(rEn)})` : ""}`
+          : state.lang === "tc"
+            ? `${esc(part.num_tc)}${rTc ? `（${esc(rTc)}）` : ""}`
+            : `${esc(part.num_tc)}${rTc ? `（${esc(rTc)}）` : ""} · ${esc(part.num_en)}${rEn ? ` (${esc(rEn)})` : ""}`}</div>
+        ${part.heading_tc || part.heading_en ? `<div class="statute-part-title">${state.lang === "en"
+          ? esc(part.heading_en)
+          : state.lang === "tc"
+            ? esc(part.heading_tc)
+            : `${esc(part.heading_tc)} <span style="font-weight:400;font-size:15px;color:var(--muted);">${esc(part.heading_en)}</span>`}</div>` : ""}
+      </div>
+    ` : `
+      <div class="statute-part-banner">
+        <div class="statute-part-num">搜尋結果 · 符合「${esc(state.secSearch)}」（顯示 ${visibleSecIds.length} 條）</div>
+      </div>
+    `;
+
+    const sectionsHtml = visibleSecIds.length
+      ? `<div class="statute-sheet">${partBanner}${visibleSecIds.map(sid => {
+          const sec = ch.sections[sid];
+          if (!sec) return "";
+          const isSecFocus = state.focusTarget && state.focusTarget.secId === sec.id && !state.focusTarget.tc && !state.focusTarget.en;
+          const numClean = sec.num.replace(/\.$/, "");
+          const secNumLabel = numClean === "全文" ? "全文" : (state.lang === "en" ? `s. ${numClean}` : `第 ${numClean} 條`);
+          return `
+            <article class="section-block ${isSecFocus ? "section-focus" : ""}" id="sec-${esc(sec.id)}">
+              <div class="section-head">
+                <span class="sec-num">${esc(secNumLabel)}</span>
+                <span class="sec-title">${state.lang === "en"
+                  ? esc(sec.heading_en)
+                  : state.lang === "tc"
+                    ? esc(sec.heading_tc)
+                    : `${esc(sec.heading_tc)}${sec.heading_en ? ` <span style="font-weight:500;color:var(--muted);">· ${esc(sec.heading_en)}</span>` : ""}`}</span>
+              </div>
+              <div class="${gridClass}">
+                ${state.lang !== "en" ? `<div class="sec-col tc">${renderClauseLines(sec.tc, "tc", cap, sec.id, l => formatChapterText(l, "tc", cap, null, sec.id))}</div>` : ""}
+                ${state.lang !== "tc" ? `<div class="sec-col en">${renderClauseLines(sec.en, "en", cap, sec.id, l => formatChapterText(l, "en", cap, null, sec.id))}</div>` : ""}
+              </div>
+            </article>
+          `;
+        }).join("")}</div>`
+      : `<div class="notice-card"><p>喺第 ${esc(cap)} 章搵唔到「${esc(state.secSearch)}」。</p></div>`;
+
+    main.innerHTML = headerHtml + sectionsHtml;
+  }
+
+  function renderReader() {
+    const cap = state.currentCap;
+    const main = document.getElementById("reader-main");
+
+    if (FULL_CHAPTERS[cap]) {
+      return renderFullOfficialChapter(main, cap);
+    }
+
+    const rec = byCap.get(cap);
+    const titleTc = rec ? rec.tc : `第 ${cap} 章`;
+    const titleEn = rec ? rec.en : `Cap. ${cap}`;
+    const kindLabel = rec && rec.kind === "S"
+      ? `附屬法例（主體：Cap. ${rec.parent}）`
+      : "主體條例 Ordinance";
+    const officialUrl = `https://www.elegislation.gov.hk/hk/cap${encodeURIComponent(cap)}!zh-Hant-HK`;
+
+    main.innerHTML = `
+      <div class="ord-header">
+        <span class="cap-pill">Cap. ${esc(cap)} · ${esc(kindLabel)}</span>
+        <h1>${esc(titleTc)}</h1>
+        <div class="en-title">${esc(titleEn)}</div>
+      </div>
+      <div class="notice-card">
+        <h3>本機目前尚未下載第 ${esc(cap)} 章完整官方原文</h3>
+        <p>現已載入完整官方原文嘅 6 大法例家族（共 99 章）：Cap. 1、Cap. 4、Cap. 57、Cap. 155、Cap. 571、Cap. 622 及全部附屬法例。第 ${esc(cap)} 章可先前往 <a href="${officialUrl}" target="_blank" rel="noopener">電子版香港法例官方原文 ↗</a>。</p>
+      </div>
+    `;
+  }
+
+  function renderSidebar() {
+    const body = document.getElementById("sidebar-body");
+    const headTitle = document.querySelector(".sidebar-head h2");
+    if (headTitle) {
+      let scopeLabel = "";
+      if (state.sidebarSectionKey && state.sidebarStack.length) {
+        const [sCap, sId] = state.sidebarSectionKey.split(":");
+        const entry = chapterCache.get(sCap);
+        const secObj = entry && entry.data.sections[sId];
+        if (secObj) {
+          const n = secObj.num.replace(/\.$/, "");
+          scopeLabel = n === "全文" ? "" : (state.lang === "en" ? ` · s. ${n}` : ` · 第 ${n} 條`);
+        } else if (sId) {
+          scopeLabel = ` · ${sId}`;
+        }
+      }
+      headTitle.textContent = (state.lang === "en" ? "Definitions & Cross-Refs" : "釋義及交叉引用側邊欄") + scopeLabel;
+    }
+
+    if (!state.sidebarStack.length) {
+      const tcEmpty = `
+        <div><strong>點選條文內的灰色虛線詞語或藍色交叉引用</strong></div>
+        <p style="margin-top:6px;">此欄將即時顯示有關詞語的法定釋義或所提述的條文；如釋義內包含其他界定詞語，可繼續點選以逐層展開查閱。</p>
+      `;
+      const enEmpty = `
+        <div><strong>Select any dashed defined term or blue cross-reference</strong></div>
+        <p style="margin-top:6px;">The statutory definition or referenced provision will appear here. Defined terms within a definition may be selected to expand nested definitions.</p>
+      `;
+      body.innerHTML = `<div class="empty-sidebar">${
+        state.lang === "en"
+          ? enEmpty
+          : state.lang === "tc"
+            ? tcEmpty
+            : `${tcEmpty}<div style="margin-top:14px;padding-top:12px;border-top:1px dashed var(--line);">${enEmpty}</div>`
+      }</div>`;
+      return;
+    }
+
+    const crumbs = state.sidebarStack.map(item => {
+      if (item.type === "term") {
+        const d = getDefinitionById(item.id, item.cap || state.currentCap);
+        const lbl = d ? (state.lang === "en" ? (d.en || d.tc) : (d.tc || d.en)) : item.id;
+        return `<span class="crumb">${esc(lbl)}</span>`;
+      }
+      return `<span class="crumb">${esc(item.label || item.key)}</span>`;
+    }).join(`<span>›</span>`);
+
+    const wrapScroll = (innerHtml, item) => {
+      const styleAttr = item.height ? ` style="height:${item.height}px"` : "";
+      const cls = item.height ? "def-card-scroll resized" : "def-card-scroll";
+      return `<div class="${cls}"${styleAttr}>${innerHtml}</div>`;
+    };
+
+    const resizeHandle = (idx) =>
+      `<div class="card-resize-handle" data-resize-idx="${idx}" title="上下拖拉以延長或縮短此格高度" aria-label="調整高度"></div>`;
+
+    const cards = state.sidebarStack.map((item, idx) => {
+      if (item.type === "term") {
+        const def = getDefinitionById(item.id, item.cap || state.currentCap);
+        if (!def) return "";
+        const isCross = def.cap !== state.currentCap;
+        const depthCls = item.depth > 0 ? `nested depth-${Math.min(item.depth, 3)}` : "";
+        const fmtCap = chapterCache.has(def.cap) ? def.cap : state.currentCap;
+        const fmtSecId = def.sec_id || null;
+        const tcHtml = def.def_tc ? formatChapterText(def.def_tc, "tc", fmtCap, def.id, fmtSecId) : "";
+        const enHtml = def.def_en ? formatChapterText(def.def_en, "en", fmtCap, def.id, fmtSecId) : "";
+
+        // Build explicit legal scope label (e.g. "Part XI" / "第XI部適用" vs "跨條例")
+        let scopeTag = "";
+        if (isCross) {
+          scopeTag = state.lang === "en" ? " · Cross-cap" : " · 跨條例";
+        } else if (def.scope && def.scope !== "ordinance") {
+          const entry = chapterCache.get(def.cap);
+          const u = entry && def.scope_id && entry.data.units && entry.data.units[def.scope_id];
+          if (u) {
+            scopeTag = state.lang === "en" ? ` · ${u.num_en}` : ` · ${u.num_tc}適用`;
+          } else {
+            const labelsTc = { section: "本條適用", subdivision: "本次分部適用", division: "本分部適用", part: "本部適用", schedule: "本附表適用" };
+            const labelsEn = { section: "This section", subdivision: "This Subdivision", division: "This Division", part: "This Part", schedule: "This Schedule" };
+            scopeTag = ` · ${state.lang === "en" ? (labelsEn[def.scope] || def.scope) : (labelsTc[def.scope] || def.scope)}`;
+          }
+        }
+
+        // Count alternative definitions of this same term in other scopes of the chapter
+        const curEntry = chapterCache.get(fmtCap);
+        const allForTerm = curEntry && def.en ? (curEntry.enLookup.get(def.en.toLowerCase()) || []) : [];
+        const otherCount = allForTerm.filter(d => d.id !== def.id && d.cap === def.cap).length;
+        const otherHint = otherCount > 0
+          ? `<div style="font-size:11px;color:var(--muted);margin-top:6px;">${state.lang === "en"
+              ? `Note: ${otherCount} other scoped definition(s) of "${esc(def.en)}" exist in Cap. ${esc(def.cap)}.`
+              : `註：本條例其他部／條文另有 ${otherCount} 個「${esc(def.tc || def.en)}」的定義。`}</div>`
+          : "";
+
+        let titleHtml = "";
+        let bodyInner = "";
+        if (state.lang === "tc") {
+          titleHtml = esc(def.tc || def.en);
+          bodyInner = `<div class="def-card-text">${tcHtml || enHtml}</div>${otherHint}`;
+        } else if (state.lang === "en") {
+          titleHtml = esc(def.en || def.tc);
+          bodyInner = `<div class="def-card-text">${enHtml || tcHtml}</div>${otherHint}`;
+        } else {
+          titleHtml = `${esc(def.tc || def.en)} <span style="font-weight:500;color:var(--muted);font-size:12.5px;">${esc(def.en)}</span>`;
+          bodyInner = `${tcHtml ? `<div class="def-card-text">${tcHtml}</div>` : ""}${enHtml ? `<div class="def-card-text en-sub">${enHtml}</div>` : ""}${otherHint}`;
+        }
+
+        const canJump = FULL_CHAPTERS[def.cap] && def.sec_id;
+        return `
+          <div class="def-card ${depthCls}" data-stack-idx="${idx}">
+            <div class="def-card-head">
+              <div class="def-term-title">${titleHtml}</div>
+              <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
+                <span class="def-source-badge ${isCross || (def.scope && def.scope !== "ordinance") ? "cross" : ""}">Cap. ${esc(def.cap)} ${esc(def.sec)}${esc(scopeTag)}</span>
+              </div>
+            </div>
+            ${wrapScroll(bodyInner, item)}
+            <div class="def-card-actions">
+              <span>${state.lang === "en"
+                ? (item.depth === 0 ? "Root definition" : `Nested depth ${item.depth}`)
+                : (item.depth === 0 ? "根層釋義" : `第 ${item.depth} 層嵌套釋義`)}</span>
+              <div>
+                ${canJump ? `<button class="mini-btn" data-open-cap="${esc(def.cap)}" data-open-sec="${esc(def.sec_id)}" data-focus-tc="${esc(def.tc || "")}" data-focus-en="${esc(def.en || "")}">${state.lang === "en" ? `Go to Cap. ${esc(def.cap)} ${esc(def.sec)}` : `跳至 Cap. ${esc(def.cap)} ${esc(def.sec)}`} →</button>` : ""}
+                <button class="mini-btn" data-remove-idx="${idx}">✕ ${state.lang === "en" ? "Close" : "關閉"}</button>
+              </div>
+            </div>
+            ${resizeHandle(idx)}
+          </div>
+        `;
+      } else {
+        // Cross-reference preview card for ANY loaded full chapter (Sections, Parts, Divisions, Subdivisions, Schedules!)
+        const key = item.key || "";
+        const colonIdx = key.indexOf(":");
+        const prefix = colonIdx > 0 ? key.slice(0, colonIdx) : "";
+        const targetId = colonIdx > 0 ? key.slice(colonIdx + 1) : "";
+
+        if (prefix && prefix !== "cap" && prefix !== "href" && chapterCache.has(prefix)) {
+          const tData = chapterCache.get(prefix).data;
+          // 1. Structural unit (Part / Division / Subdivision / Schedule)
+          const unit = tData.units && tData.units[targetId];
+          if (unit) {
+            const kindMapTc = { part: "部", division: "分部", subdivision: "次分部", schedule: "附表" };
+            const kindMapEn = { part: "Part", division: "Division", subdivision: "Subdivision", schedule: "Schedule" };
+            const badgeText = state.lang === "en"
+              ? (kindMapEn[unit.kind] || unit.kind)
+              : state.lang === "tc"
+                ? (kindMapTc[unit.kind] || unit.kind)
+                : `${kindMapTc[unit.kind] || ""} ${kindMapEn[unit.kind] || unit.kind}`.trim();
+            const firstSecId = unit.sections[0] || "";
+            const secButtons = unit.sections.map(sid => {
+              const s = tData.sections[sid];
+              if (!s) return "";
+              const numClean = s.num.replace(/\.$/, "");
+              const labelHtml = state.lang === "en"
+                ? `<strong>s. ${esc(numClean)}</strong> ${esc(s.heading_en)}`
+                : `<strong>第 ${esc(numClean)} 條</strong> ${esc(s.heading_tc)}`;
+              return `<li><button class="unit-sec-btn" data-ref-key="${esc(prefix)}:${esc(sid)}">
+                <span>${labelHtml}</span>
+                <span style="color:var(--muted);font-size:11px;">${state.lang === "en" ? "Preview" : "預覽"}</span>
+              </button></li>`;
+            }).join("");
+
+            const unitTitle = state.lang === "en"
+              ? `Cap. ${esc(prefix)} ${esc(unit.num_en)}${unit.heading_en ? ` · ${esc(unit.heading_en)}` : ""}`
+              : `Cap. ${esc(prefix)} ${esc(unit.num_tc)}${unit.heading_tc ? ` · ${esc(unit.heading_tc)}` : ""}`;
+            const unitSub = state.lang === "both"
+              ? `<div style="font-size:12px;color:var(--muted);margin-bottom:6px;">${esc(unit.num_en)}${unit.heading_en ? ` — ${esc(unit.heading_en)}` : ""}（共 ${unit.sections.length} 條）</div>`
+              : `<div style="font-size:12px;color:var(--muted);margin-bottom:6px;">${state.lang === "en" ? `${unit.sections.length} sections` : `共 ${unit.sections.length} 條`}</div>`;
+
+            return `
+              <div class="def-card nested" data-stack-idx="${idx}">
+                <div class="def-card-head">
+                  <div class="def-term-title">${unitTitle}</div>
+                  <span class="def-source-badge cross">${badgeText}</span>
+                </div>
+                ${wrapScroll(`${unitSub}<ul class="unit-sec-list">${secButtons}</ul>`, item)}
+                <div class="def-card-actions">
+                  ${firstSecId ? `<button class="mini-btn" data-open-cap="${esc(prefix)}" data-open-sec="${esc(firstSecId)}">${state.lang === "en" ? "Jump to first section" : "跳至主畫面此範圍首條"} →</button>` : `<span></span>`}
+                  <button class="mini-btn" data-remove-idx="${idx}">✕ ${state.lang === "en" ? "Close" : "關閉"}</button>
+                </div>
+                ${resizeHandle(idx)}
+              </div>
+            `;
+          }
+          // 2. Specific section inside target chapter
+          const sec = tData.sections && tData.sections[targetId];
+          if (sec) {
+            const numClean = sec.num.replace(/\.$/, "");
+            const secTitle = state.lang === "en"
+              ? `Cap. ${esc(prefix)} s. ${esc(numClean)} · ${esc(sec.heading_en)}`
+              : `Cap. ${esc(prefix)} 第 ${esc(numClean)} 條 · ${esc(sec.heading_tc)}`;
+            let secBody = "";
+            if (state.lang === "tc") {
+              secBody = `<div class="def-card-text">${renderClauseLines(sec.tc, "tc", prefix, "", l => formatChapterText(l, "tc", prefix, null, sec.id))}</div>`;
+            } else if (state.lang === "en") {
+              secBody = `<div class="def-card-text">${renderClauseLines(sec.en, "en", prefix, "", l => formatChapterText(l, "en", prefix, null, sec.id))}</div>`;
+            } else {
+              secBody = `<div class="def-card-text">${renderClauseLines(sec.tc, "tc", prefix, "", l => formatChapterText(l, "tc", prefix, null, sec.id))}</div><div class="def-card-text en-sub">${renderClauseLines(sec.en, "en", prefix, "", l => formatChapterText(l, "en", prefix, null, sec.id))}</div>`;
+            }
+            return `
+              <div class="def-card nested" data-stack-idx="${idx}">
+                <div class="def-card-head">
+                  <div class="def-term-title">${secTitle}</div>
+                  <span class="def-source-badge cross">${prefix !== state.currentCap ? (state.lang === "en" ? "Cross-cap section" : "跨條例條文預覽") : (state.lang === "en" ? "Section preview" : "條文原文預覽")}</span>
+                </div>
+                ${wrapScroll(secBody, item)}
+                <div class="def-card-actions">
+                  <button class="mini-btn" data-open-cap="${esc(prefix)}" data-open-sec="${esc(sec.id)}">${state.lang === "en" ? `Jump to Cap. ${esc(prefix)} s. ${esc(numClean)}` : `跳至 Cap. ${esc(prefix)} 第 ${esc(numClean)} 條`} →</button>
+                  <button class="mini-btn" data-remove-idx="${idx}">✕ ${state.lang === "en" ? "Close" : "關閉"}</button>
+                </div>
+                ${resizeHandle(idx)}
+              </div>
+            `;
+          }
+        }
+
+        if (prefix === "cap") {
+          const targetCap = targetId;
+          const rec = byCap.get(targetCap);
+          const capTitle = rec
+            ? (state.lang === "en" ? `Cap. ${esc(targetCap)} ${esc(rec.en)}` : `Cap. ${esc(targetCap)} ${esc(rec.tc)}`)
+            : `Cap. ${esc(targetCap)}`;
+          const isLoaded = !!FULL_CHAPTERS[targetCap];
+          return `
+            <div class="def-card nested" data-stack-idx="${idx}">
+              <div class="def-card-head">
+                <div class="def-term-title">${capTitle}</div>
+                <span class="def-source-badge cross">${state.lang === "en" ? "Cross-ordinance" : "跨條例引用"}</span>
+              </div>
+              ${wrapScroll(`<div class="def-card-text">${rec ? (state.lang === "en" ? esc(rec.en) : `${esc(rec.tc)}（${rec.en}）`) : "External ordinance"}${isLoaded ? (state.lang === "en" ? "\nFull official text available locally." : "\n已內置完整官方原文，可直接打開閱讀。") : ""}</div>`, item)}
+              <div class="def-card-actions">
+                <button class="mini-btn" data-open-cap="${esc(targetCap)}">${state.lang === "en" ? `Open Cap. ${esc(targetCap)}` : `打開 Cap. ${esc(targetCap)}`} →</button>
+                <button class="mini-btn" data-remove-idx="${idx}">✕ ${state.lang === "en" ? "Close" : "關閉"}</button>
+              </div>
+              ${resizeHandle(idx)}
+            </div>
+          `;
+        }
+
+        return `
+          <div class="def-card nested" data-stack-idx="${idx}">
+            <div class="def-card-head">
+              <div class="def-term-title">${esc(item.label || key)}</div>
+              <span class="def-source-badge cross">${state.lang === "en" ? "External ref" : "外部參考"}</span>
+            </div>
+            <div class="def-card-actions">
+              <span>${esc(key)}</span>
+              <button class="mini-btn" data-remove-idx="${idx}">✕ ${state.lang === "en" ? "Close" : "關閉"}</button>
+            </div>
+          </div>
+        `;
+      }
+    }).join("");
+
+    body.innerHTML = `<div class="breadcrumb-trail">${crumbs}</div>${cards}`;
+  }
+
+  function showIndex() {
+    state.view = "index";
+    document.getElementById("view-index").classList.remove("hidden");
+    document.getElementById("view-reader").classList.add("hidden");
+    document.getElementById("back-to-index").classList.add("hidden");
+    renderIndex();
+    window.scrollTo({ top: 0 });
+  }
+
+  async function openChapter(cap, secId = null, focusInfo = null) {
+    const nextSecKey = secId ? `${cap}:${secId}` : null;
+    if (nextSecKey !== state.sidebarSectionKey) {
+      state.sidebarStack = [];
+      state.sidebarSectionKey = nextSecKey;
+    }
+    state.view = "reader";
+    state.currentCap = cap;
+    state.secSearch = "";
+    state.focusTarget = secId
+      ? { secId, tc: (focusInfo && focusInfo.tc) || "", en: (focusInfo && focusInfo.en) || "" }
+      : null;
+
+    document.getElementById("view-index").classList.add("hidden");
+    document.getElementById("view-reader").classList.remove("hidden");
+    document.getElementById("back-to-index").classList.remove("hidden");
+    document.getElementById("lang-switch").classList.remove("hidden");
+
+    if (FULL_CHAPTERS[cap]) {
+      renderReader(); // show loading state immediately if uncached
+      const entry = await ensureChapter(cap);
+      if (entry && secId && entry.data.sections[secId]) {
+        const pid = entry.data.sections[secId].part;
+        const pIdx = entry.data.parts.findIndex(p => p.id === pid);
+        state.currentPartIdx = pIdx >= 0 ? pIdx : 0;
+      } else {
+        state.currentPartIdx = 0;
+      }
+    }
+
+    renderReader();
+    renderSidebar();
+    if (secId) {
+      const secEl = document.getElementById(`sec-${secId}`);
+      const exactLine = secEl && secEl.querySelector(".clause-line.clause-focus");
+      if (exactLine) {
+        exactLine.scrollIntoView({ behavior: "smooth", block: "center" });
+      } else if (secEl) {
+        secEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    } else {
+      window.scrollTo({ top: 0 });
+    }
+  }
+
+  function pulseSidebarCard(idx) {
+    const card = document.querySelector(`[data-stack-idx="${idx}"]`);
+    if (!card) return;
+    card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    card.classList.remove("pulse");
+    void card.offsetWidth;
+    card.classList.add("pulse");
+    setTimeout(() => card.classList.remove("pulse"), 900);
+  }
+
+  function syncSidebarSectionScope(sourceSectionKey) {
+    if (sourceSectionKey && sourceSectionKey !== state.sidebarSectionKey) {
+      state.sidebarStack = [];
+      state.sidebarSectionKey = sourceSectionKey;
+    }
+  }
+
+  function openTerm(termId, fromSidebarIdx = null, sourceSectionKey = null, termCap = state.currentCap) {
+    if (!getDefinitionById(termId, termCap)) return;
+    if (fromSidebarIdx === null) {
+      syncSidebarSectionScope(sourceSectionKey);
+    }
+    const existingIdx = state.sidebarStack.findIndex(x => x.type === "term" && x.id === termId);
+    if (existingIdx !== -1) {
+      return pulseSidebarCard(existingIdx);
+    }
+    if (fromSidebarIdx === null) {
+      state.sidebarStack.push({ type: "term", id: termId, cap: termCap, depth: 0 });
+    } else {
+      const parent = state.sidebarStack[fromSidebarIdx];
+      state.sidebarStack.splice(fromSidebarIdx + 1, 0, {
+        type: "term",
+        id: termId,
+        cap: termCap,
+        depth: (parent ? parent.depth : 0) + 1,
+      });
+    }
+    renderReader();
+    renderSidebar();
+  }
+
+  async function openRef(refKey, label = "", sourceSectionKey = null) {
+    if (sourceSectionKey) {
+      syncSidebarSectionScope(sourceSectionKey);
+    }
+    const existingIdx = state.sidebarStack.findIndex(x => x.type === "ref" && x.key === refKey);
+    if (existingIdx !== -1) {
+      return pulseSidebarCard(existingIdx);
+    }
+    // If referencing a section/unit in another one of our 99 full chapters, lazy-load it on the fly!
+    const colonIdx = refKey.indexOf(":");
+    const targetCap = colonIdx > 0 ? refKey.slice(0, colonIdx) : "";
+    if (targetCap && targetCap !== "cap" && targetCap !== "href" && FULL_CHAPTERS[targetCap] && !chapterCache.has(targetCap)) {
+      await ensureChapter(targetCap);
+    }
+    state.sidebarStack.push({ type: "ref", key: refKey, label });
+    renderSidebar();
+  }
+
+  // Global delegated event handlers
+  document.addEventListener("click", (e) => {
+    if (e.target.closest("#home-btn") || e.target.closest("#back-to-index")) {
+      return showIndex();
+    }
+
+    const toggleSubsBtn = e.target.closest("[data-toggle-subs]");
+    if (toggleSubsBtn) {
+      const pCap = toggleSubsBtn.dataset.toggleSubs;
+      if (state.expandedSubs.has(pCap)) state.expandedSubs.delete(pCap);
+      else state.expandedSubs.add(pCap);
+      return renderIndex();
+    }
+
+    if (e.target.id === "load-more-btn") {
+      state.pageSize += 80;
+      return renderIndex();
+    }
+
+    const langBtn = e.target.closest(".lang-btn");
+    if (langBtn) {
+      state.lang = langBtn.dataset.lang;
+      document.querySelectorAll(".lang-btn").forEach(b => b.classList.toggle("active", b === langBtn));
+      if (state.view === "index") {
+        return renderIndex();
+      }
+      renderReader();
+      return renderSidebar();
+    }
+
+    const curEntry = chapterCache.get(state.currentCap);
+    if (e.target.id === "prev-part" && state.currentPartIdx > 0) {
+      state.currentPartIdx--;
+      state.secSearch = "";
+      state.sidebarStack = [];
+      state.sidebarSectionKey = null;
+      renderReader();
+      renderSidebar();
+      return window.scrollTo({ top: 0 });
+    }
+
+    if (e.target.id === "next-part" && curEntry && state.currentPartIdx < curEntry.data.parts.length - 1) {
+      state.currentPartIdx++;
+      state.secSearch = "";
+      state.sidebarStack = [];
+      state.sidebarSectionKey = null;
+      renderReader();
+      renderSidebar();
+      return window.scrollTo({ top: 0 });
+    }
+
+    if (e.target.id === "clear-sidebar") {
+      state.sidebarStack = [];
+      state.sidebarSectionKey = null;
+      renderReader();
+      return renderSidebar();
+    }
+
+    const removeBtn = e.target.closest("[data-remove-idx]");
+    if (removeBtn) {
+      state.sidebarStack.splice(Number(removeBtn.dataset.removeIdx), 1);
+      renderReader();
+      return renderSidebar();
+    }
+
+    const getSourceSectionKey = (el) => {
+      const secBlock = el.closest("[id^='sec-']");
+      if (!secBlock || !state.currentCap) return null;
+      return `${state.currentCap}:${secBlock.id.slice(4)}`;
+    };
+
+    const termEl = e.target.closest("[data-term-id]");
+    if (termEl) {
+      const inSidebar = termEl.closest("[data-stack-idx]");
+      const srcSecKey = inSidebar ? null : getSourceSectionKey(termEl);
+      return openTerm(termEl.dataset.termId, inSidebar ? Number(inSidebar.dataset.stackIdx) : null, srcSecKey, termEl.dataset.termCap || state.currentCap);
+    }
+
+    const refEl = e.target.closest("[data-ref-key]");
+    if (refEl) {
+      const inSidebar = refEl.closest("[data-stack-idx]");
+      const srcSecKey = inSidebar ? null : getSourceSectionKey(refEl);
+      return openRef(refEl.dataset.refKey, refEl.textContent, srcSecKey);
+    }
+
+    const openCapEl = e.target.closest("[data-open-cap]");
+    if (openCapEl) {
+      const focusInfo = (openCapEl.dataset.focusTc || openCapEl.dataset.focusEn)
+        ? { tc: openCapEl.dataset.focusTc || "", en: openCapEl.dataset.focusEn || "" }
+        : null;
+      return openChapter(openCapEl.dataset.openCap, openCapEl.dataset.openSec || null, focusInfo);
+    }
+
+    if (state.focusTarget && e.target.closest("#reader-main")) {
+      state.focusTarget = null;
+      document.querySelectorAll(".clause-focus").forEach(el => el.classList.remove("clause-focus"));
+      document.querySelectorAll(".section-focus").forEach(el => el.classList.remove("section-focus"));
+    }
+  });
+
+  document.addEventListener("change", (e) => {
+    if (e.target.id === "part-select") {
+      state.currentPartIdx = Number(e.target.value);
+      state.secSearch = "";
+      state.sidebarStack = [];
+      state.sidebarSectionKey = null;
+      renderReader();
+      renderSidebar();
+      window.scrollTo({ top: 0 });
+    } else if (e.target.id === "subleg-select" && e.target.value) {
+      openChapter(e.target.value);
+    }
+  });
+
+  document.addEventListener("input", (e) => {
+    if (e.target.id === "index-search") {
+      state.query = e.target.value;
+      state.pageSize = 60;
+      renderIndex();
+    } else if (e.target.id === "sec-jump-input") {
+      state.secSearch = e.target.value;
+      renderReader();
+      const inp = document.getElementById("sec-jump-input");
+      if (inp) {
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      }
+    }
+  });
+
+  // Horizontal drag-to-resize for the right sidebar width (drag left/right edge)
+  document.addEventListener("pointerdown", (e) => {
+    const resizer = e.target.closest("#sidebar-resizer");
+    if (!resizer) return;
+    const layout = document.getElementById("view-reader");
+    const pane = document.getElementById("right-pane");
+    if (!layout || !pane) return;
+
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = pane.getBoundingClientRect().width;
+    resizer.classList.add("dragging");
+    document.body.style.cursor = "ew-resize";
+
+    const onMove = (ev) => {
+      const maxW = Math.round(window.innerWidth * 0.68);
+      const nextW = Math.max(260, Math.min(maxW, Math.round(startW + (startX - ev.clientX))));
+      layout.style.setProperty("--sidebar-w", `${nextW}px`);
+    };
+
+    const onUp = () => {
+      resizer.classList.remove("dragging");
+      document.body.style.cursor = "";
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  });
+
+  // Vertical drag-to-resize on each sidebar card's bottom border handle
+  document.addEventListener("pointerdown", (e) => {
+    const handle = e.target.closest(".card-resize-handle");
+    if (!handle) return;
+    const idx = Number(handle.dataset.resizeIdx);
+    const card = handle.closest(".def-card");
+    const scrollEl = card && card.querySelector(".def-card-scroll");
+    if (!scrollEl) return;
+
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = scrollEl.getBoundingClientRect().height;
+    handle.classList.add("dragging");
+
+    const onMove = (ev) => {
+      const nextH = Math.max(56, Math.min(window.innerHeight * 0.8, Math.round(startH + (ev.clientY - startY))));
+      scrollEl.classList.add("resized");
+      scrollEl.style.height = `${nextH}px`;
+      if (state.sidebarStack[idx]) state.sidebarStack[idx].height = nextH;
+    };
+
+    const onUp = () => {
+      handle.classList.remove("dragging");
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  });
+
+  // Start cleanly on the full Hong Kong Legislation Index
+  showIndex();
+})();
