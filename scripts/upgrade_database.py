@@ -365,13 +365,14 @@ EN_SCH_RE = re.compile(r"\bSchedule\s+([0-9]+[A-Z]*)\b(?!\s+to\s+(?:the\s+|Cap\.
 EN_REL_SUBDIV_RE = re.compile(r"\bSubdivision\s+([0-9]+[A-Z]*)\b(?!\s+of\s+Division)")
 EN_REL_DIV_RE = re.compile(r"\bDivision\s+([0-9]+[A-Z]*)\b(?!\s+of\s+Part)")
 EN_CAP_RE = re.compile(r"\bCap\.\s*([0-9]+[A-Z]*)\b")
+EN_SUB_CHAIN = r"(?:\([0-9a-zA-Z]+\)(?:\s*(?:,|and|or|to)\s*\([0-9a-zA-Z]+\))*)*"
 EN_SEC_SINGLE_RE = re.compile(
-    r"\b((?:section|s\.|rule|r\.|regulation|reg\.|article)\s*([0-9]+[A-Z]*)(?:\([^)]+\))*)"
+    rf"\b((?:section|s\.|rule|r\.|regulation|reg\.|article)\s*([0-9]+[A-Z]*){EN_SUB_CHAIN})"
     r"(?!\s+of\s+(?:the\s+|Cap\.|that\s+|Schedule))",
     re.I,
 )
 EN_SEC_MULTI_RE = re.compile(
-    r"\b(sections?|ss?\.|rules?|regulations?)\s+([0-9]+[A-Z]*(?:\([^)]+\))*(?:\s*(?:,|and|or|to)\s*[0-9]+[A-Z]*(?:\([^)]+\))*)+)"
+    rf"\b(sections?|ss?\.|rules?|regulations?)\s+([0-9]+[A-Z]*{EN_SUB_CHAIN}(?:\s*(?:,|and|or|to)\s*(?:section\s+|s\.\s*)?[0-9]+[A-Z]*{EN_SUB_CHAIN})+)"
     r"(?!\s+of\s+(?:the\s+|Cap\.|that\s+|Schedule))",
     re.I,
 )
@@ -383,18 +384,22 @@ TC_SCH_RE = re.compile(r"(?<!》)(?<!章)附表\s*([0-9]+[A-Z]*)")
 TC_REL_SUBDIV_RE = re.compile(r"第\s*([0-9]+[A-Z]*)\s*次分部")
 TC_REL_DIV_RE = re.compile(r"(?<!部)第\s*([0-9]+[A-Z]*)\s*分部")
 TC_CAP_RE = re.compile(r"第\s*([0-9]+[A-Z]*)\s*章")
-TC_SEC_SINGLE_RE = re.compile(r"(?<!》)(?<!章)(?<!條例)(第\s*([0-9]+[A-Z]*)\s*(?:\([^)]+\))*\s*條)")
-TC_SEC_MULTI_RE = re.compile(r"(?<!》)(?<!章)(?<!條例)第\s*([0-9]+[A-Z]*(?:\([^)]+\))*(?:\s*(?:、|及|或|至)\s*[0-9]+[A-Z]*(?:\([^)]+\))*)+)\s*條")
+TC_SUB_CHAIN = r"(?:\([^)（）]{1,12}\)(?:\s*(?:、|及|或|至)\s*\([^)（）]{1,12}\))*)*"
+TC_SEC_CHAIN_RE = re.compile(
+    rf"(?<!》)(?<!章)(?<!條例)第\s*([0-9]+[A-Z]*{TC_SUB_CHAIN}(?:\s*(?:、|及|或|至)\s*(?:第\s*)?[0-9]+[A-Z]*{TC_SUB_CHAIN})*)\s*條"
+)
 
 # Continuation lists immediately following an ALREADY-tagged [[ref:...]] token:
 # e.g. [[ref:622:s500|section 500]], 501, 502 or 503
-#      [[ref:622:sch1|附表1]]、2、3或7
-#      [[ref:622:P11:D2:SD1|Subdivision 1]] or 2
+#      [[ref:571:s17|section 17]] (investment of funds) or 241
+#      [[ref:622:s100|section 100(1)(a)]] or (b) or (2)(c) or 108(1)(a) or (b)
 CONT_EN_SEC_RE = re.compile(
-    r"(\[\[ref:([^:]+):s[0-9A-Za-z]+\|[^\]]+\]\])((?:\s*(?:,|and|or|to)\s*[0-9]+[A-Z]*(?:\([^)]+\))*)+)"
+    rf"(\[\[ref:([^:]+):s[0-9A-Za-z]+\|[^\]]+\]\])"
+    rf"((?:\s*\([^()]{{1,55}}\))?(?:\s*(?:,|and|or|to)\s*(?:\([0-9a-zA-Z]+\)(?:\([0-9a-zA-Z]+\))*|[0-9]+[A-Z]*{EN_SUB_CHAIN}(?:\s*\([^()]{{1,55}}\))?))+)"
 )
 CONT_TC_SEC_RE = re.compile(
-    r"(\[\[ref:([^:]+):s[0-9A-Za-z]+\|[^\]]+\]\])((?:\s*(?:、|及|或|至)\s*[0-9]+[A-Z]*(?:\([^)]+\))*)+(?:\s*條)?)"
+    rf"(\[\[ref:([^:]+):s[0-9A-Za-z]+\|[^\]]+\]\])"
+    rf"((?:\s*(?:、|及|或|至)\s*(?:第\s*)?[0-9]+[A-Z]*{TC_SUB_CHAIN})+(?:\s*條)?)"
 )
 CONT_UNIT_EN_RE = re.compile(
     r"(\[\[ref:([^:]+):(P[0-9A-Za-z]+(?::D[0-9A-Za-z]+(?::SD[0-9A-Za-z]+)?)?|sch[0-9A-Za-z]+)\|[^\]]+\]\])"
@@ -529,20 +534,36 @@ def enrich_text_refs(
         text = apply_outside_refs(text, lambda s: TC_CAP_RE.sub(
             lambda m: tag(f"cap:{m.group(1).upper()}", m.group(0)) if m.group(1).upper() in all_caps and m.group(1).upper() != cap else m.group(0), s
         ))
-        # 7. Compound TC sections: "第12、13及14條" / "第12至15條"
-        def repl_tc_multi(m):
+        # 7. Unified TC section chain (handles single & multi-section + bracketed subsections/paragraphs)
+        #    e.g. 第35(3)及(4)條, 第28(1)(b)或29(1)或(3)條, 第100(1)(a)或(b)或(2)(c)或108(1)(a)或(b)條, 第201及202條
+        tc_item_re = re.compile(rf"(?:第\s*)?([0-9]+[A-Z]*){TC_SUB_CHAIN}")
+        def repl_tc_chain(m):
+            full = m.group(0)
             body = m.group(1)
-            def repl_num(nm):
-                num = nm.group(1)
-                sid = f"s{num}"
-                return tag(f"{cap}:{sid}", f"第{nm.group(0)}條") if sid in valid_secs else nm.group(0)
-            new_body = re.sub(r"([0-9]+[A-Z]*)(?:\([^)]+\))*", repl_num, body)
-            return new_body
-        text = apply_outside_refs(text, lambda s: TC_SEC_MULTI_RE.sub(repl_tc_multi, s))
-        # 8. Single TC section: "第98條" / "第8G(1)條"
-        text = apply_outside_refs(text, lambda s: TC_SEC_SINGLE_RE.sub(
-            lambda m: tag(f"{cap}:s{m.group(2)}", m.group(1)) if f"s{m.group(2)}" in valid_secs else m.group(0), s
-        ))
+            matches = list(tc_item_re.finditer(body))
+            if not matches:
+                return full
+            if len(matches) == 1:
+                sid = f"s{matches[0].group(1)}"
+                return tag(f"{cap}:{sid}", full) if sid in valid_secs else full
+            # Multiple sections in one chain: wrap each section's exact span cleanly!
+            out_parts = []
+            pos = 0
+            for idx, im in enumerate(matches):
+                if im.start() > pos:
+                    out_parts.append(body[pos:im.start()])
+                sid = f"s{im.group(1)}"
+                span_txt = im.group(0)
+                if idx == 0:
+                    span_txt = "第" + span_txt
+                if idx == len(matches) - 1:
+                    span_txt = span_txt + "條"
+                out_parts.append(tag(f"{cap}:{sid}", span_txt) if sid in valid_secs else span_txt)
+                pos = im.end()
+            if pos < len(body):
+                out_parts.append(body[pos:])
+            return "".join(out_parts)
+        text = apply_outside_refs(text, lambda s: TC_SEC_CHAIN_RE.sub(repl_tc_chain, s))
 
     # 9. Continuation lists immediately following an existing [[ref:...]] tag
     #    e.g. "[[ref:622:s500|section 500]], 501, 502 or 503" -> tag 501, 502, 503 too!
@@ -554,7 +575,11 @@ def enrich_text_refs(
             num = nm.group(1)
             sid = f"s{num}"
             return tag(f"{cap}:{sid}", nm.group(0)) if sid in valid_secs else nm.group(0)
-        new_tail = re.sub(r"\b([0-9]+[A-Z]*)(?:\([^)]+\))*", repl_num, tail) if lang == "en" else re.sub(r"([0-9]+[A-Z]*)(?:\([^)]+\))*", repl_num, tail)
+        # Only match section numbers NOT inside parentheses (so (1), (2) aren't turned into s1, s2!)
+        if lang == "en":
+            new_tail = re.sub(r"(?<!\()\b([0-9]+[A-Z]*)(?:\([^)]+\))*(?!\))", repl_num, tail)
+        else:
+            new_tail = re.sub(r"(?<!\()(?<!（)(?:第\s*)?([0-9]+[A-Z]*)(?:\([^)]+\))*(?!\))(?!）)", repl_num, tail)
         return head + new_tail
 
     def repl_cont_unit(m):
