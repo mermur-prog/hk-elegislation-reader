@@ -525,10 +525,8 @@
               const rTc = formatSectionRange(p, ch.sections, "tc");
               const rEn = formatSectionRange(p, ch.sections, "en");
               const optText = state.lang === "en"
-                ? `${p.num_en} ${p.heading_en}${rEn ? ` (${rEn})` : ""}`
-                : state.lang === "tc"
-                  ? `${p.num_tc} ${p.heading_tc}${rTc ? `（${rTc}）` : ""}`
-                  : `${p.num_tc} ${p.heading_tc}${rTc ? `（${rTc}）` : ""} · ${p.num_en}${rEn ? ` (${rEn})` : ""}`;
+                ? `${p.num_en}${p.heading_en ? ` · ${p.heading_en}` : ""}${rEn ? ` (${rEn})` : ""}`
+                : `${p.num_tc}${p.heading_tc ? ` · ${p.heading_tc}` : ""}${rTc ? `（${rTc}）` : ""}`;
               return `<option value="${idx}" ${idx === state.currentPartIdx ? "selected" : ""}>${esc(optText)}</option>`;
             }).join("")}
           </select>
@@ -640,15 +638,32 @@
   }
 
   // ==================== LEFT COLLAPSIBLE ORDINANCE TOC + SCROLL SPY ====================
+  const TOC_CHEV_SVG = `<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg>`;
+
   function renderLeftToc(cap) {
     const tocBody = document.getElementById("toc-body");
     const tocTitle = document.getElementById("toc-title");
     const collapseBtn = document.getElementById("toc-collapse-all");
+    const closeBtn = document.getElementById("toc-panel-close");
+    const reopenTab = document.getElementById("toc-reopen-tab");
     const toggleBtn = document.getElementById("toggle-toc-btn");
     if (!tocBody) return;
 
-    if (tocTitle) tocTitle.textContent = state.lang === "en" ? "Ordinance Index" : "條例目錄";
-    if (collapseBtn) collapseBtn.textContent = state.lang === "en" ? "Collapse all" : "全部摺疊";
+    if (tocTitle) tocTitle.textContent = state.lang === "en" ? "Contents" : "條例目錄";
+    if (collapseBtn) {
+      const lbl = state.lang === "en" ? "Collapse all branches" : "收起全部展開層級";
+      collapseBtn.title = lbl;
+      collapseBtn.setAttribute("aria-label", lbl);
+    }
+    if (closeBtn) {
+      const lbl = state.lang === "en" ? "Hide sidebar" : "收起左側目錄欄";
+      closeBtn.title = lbl;
+      closeBtn.setAttribute("aria-label", lbl);
+    }
+    if (reopenTab) {
+      const sp = reopenTab.querySelector("span");
+      if (sp) sp.textContent = state.lang === "en" ? "Index" : "目錄";
+    }
     if (toggleBtn) toggleBtn.textContent = state.lang === "en" ? "☰ Index" : "☰ 目錄";
 
     const entry = chapterCache.get(cap);
@@ -662,14 +677,15 @@
       const s = ch.sections[sid];
       if (!s) return "";
       const n = s.num.replace(/\.$/, "");
-      const numTxt = n === "全文" ? "全文" : (state.lang === "en" ? `s. ${n}` : `第${n}條`);
+      const numTxt = n === "全文" ? "全文" : (state.lang === "en" ? `s.${n}` : n);
       const headTxt = state.lang === "en" ? s.heading_en : (s.heading_tc || s.heading_en);
+      const fullTip = n === "全文" ? headTxt : (state.lang === "en" ? `s. ${n} ${headTxt}` : `第 ${n} 條 ${headTxt}`);
       const isAct = state.activeTocSecId === sid;
       return `
         <div class="toc-row toc-sec-row${isAct ? " is-active" : ""}" data-toc-sec-row="${esc(sid)}">
-          <span class="toc-chev-spacer"></span>
-          <button class="toc-btn" data-toc-sec="${esc(sid)}" data-toc-part-idx="${partIdx}">
-            <span class="toc-sec-num">${esc(numTxt)}</span>${esc(headTxt)}
+          <button class="toc-btn" data-toc-sec="${esc(sid)}" data-toc-part-idx="${partIdx}" title="${esc(fullTip)}">
+            <span class="toc-sec-num">${esc(numTxt)}</span>
+            <span class="toc-text">${esc(headTxt)}</span>
           </button>
         </div>
       `;
@@ -681,6 +697,7 @@
       const pNum = state.lang === "en" ? part.num_en : part.num_tc;
       const pHead = state.lang === "en" ? part.heading_en : (part.heading_tc || part.heading_en);
       const pRange = formatSectionRange(part, ch.sections, state.lang === "en" ? "en" : "tc");
+      const pTip = `${pNum}${pHead ? ` · ${pHead}` : ""}${pRange ? ` (${pRange})` : ""}`;
 
       const childrenHtml = nodes.map(node => {
         if (node.type === "section") {
@@ -692,6 +709,8 @@
         const dOpen = state.tocExpanded.has(dId);
         const dNum = state.lang === "en" ? dUnit.num_en : dUnit.num_tc;
         const dHead = state.lang === "en" ? dUnit.heading_en : (dUnit.heading_tc || dUnit.heading_en);
+        const dRange = formatSectionRange(dUnit, ch.sections, state.lang === "en" ? "en" : "tc");
+        const dTip = `${dNum}${dHead ? ` · ${dHead}` : ""}${dRange ? ` (${dRange})` : ""}`;
 
         const divChildrenHtml = node.children.map(child => {
           if (child.type === "section") {
@@ -703,12 +722,15 @@
           const sdOpen = state.tocExpanded.has(sdId);
           const sdNum = state.lang === "en" ? sdUnit.num_en : sdUnit.num_tc;
           const sdHead = state.lang === "en" ? sdUnit.heading_en : (sdUnit.heading_tc || sdUnit.heading_en);
+          const sdRange = formatSectionRange(sdUnit, ch.sections, state.lang === "en" ? "en" : "tc");
+          const sdTip = `${sdNum}${sdHead ? ` · ${sdHead}` : ""}${sdRange ? ` (${sdRange})` : ""}`;
           return `
             <div class="toc-group">
               <div class="toc-row toc-subdiv-row" data-toc-unit-row="${esc(sdId)}">
-                <button class="toc-chev" data-toc-toggle="${esc(sdId)}" aria-expanded="${sdOpen}" title="展開或摺疊">${sdOpen ? "▾" : "▸"}</button>
-                <button class="toc-btn" data-toc-unit="${esc(sdId)}" data-toc-part-idx="${partIdx}">
-                  ${esc(sdNum)}${sdHead ? ` · ${esc(sdHead)}` : ""}
+                <button class="toc-chev" data-toc-toggle="${esc(sdId)}" aria-expanded="${sdOpen}" aria-label="展開或摺疊 ${esc(sdNum)}">${TOC_CHEV_SVG}</button>
+                <button class="toc-btn" data-toc-unit="${esc(sdId)}" data-toc-part-idx="${partIdx}" title="${esc(sdTip)}">
+                  <span class="toc-code">${esc(sdNum)}</span>
+                  ${sdHead ? `<span class="toc-text">${esc(sdHead)}</span>` : ""}
                 </button>
               </div>
               <div class="toc-children${sdOpen ? "" : " collapsed"}" data-toc-children="${esc(sdId)}">
@@ -721,9 +743,10 @@
         return `
           <div class="toc-group">
             <div class="toc-row toc-div-row" data-toc-unit-row="${esc(dId)}">
-              <button class="toc-chev" data-toc-toggle="${esc(dId)}" aria-expanded="${dOpen}" title="展開或摺疊">${dOpen ? "▾" : "▸"}</button>
-              <button class="toc-btn" data-toc-unit="${esc(dId)}" data-toc-part-idx="${partIdx}">
-                ${esc(dNum)}${dHead ? ` · ${esc(dHead)}` : ""}
+              <button class="toc-chev" data-toc-toggle="${esc(dId)}" aria-expanded="${dOpen}" aria-label="展開或摺疊 ${esc(dNum)}">${TOC_CHEV_SVG}</button>
+              <button class="toc-btn" data-toc-unit="${esc(dId)}" data-toc-part-idx="${partIdx}" title="${esc(dTip)}">
+                <span class="toc-code">${esc(dNum)}</span>
+                ${dHead ? `<span class="toc-text">${esc(dHead)}</span>` : ""}
               </button>
             </div>
             <div class="toc-children${dOpen ? "" : " collapsed"}" data-toc-children="${esc(dId)}">
@@ -734,11 +757,12 @@
       }).join("");
 
       return `
-        <div class="toc-group">
+        <div class="toc-group toc-part-group">
           <div class="toc-row toc-part-row" data-toc-unit-row="${esc(pId)}">
-            <button class="toc-chev" data-toc-toggle="${esc(pId)}" aria-expanded="${pOpen}" title="展開或摺疊">${pOpen ? "▾" : "▸"}</button>
-            <button class="toc-btn" data-toc-part="${partIdx}" data-toc-part-id="${esc(pId)}">
-              ${esc(pNum)}${pHead ? ` · ${esc(pHead)}` : ""}${pRange ? `<span class="toc-range">(${esc(pRange)})</span>` : ""}
+            <button class="toc-chev" data-toc-toggle="${esc(pId)}" aria-expanded="${pOpen}" aria-label="展開或摺疊 ${esc(pNum)}">${TOC_CHEV_SVG}</button>
+            <button class="toc-btn" data-toc-part="${partIdx}" data-toc-part-id="${esc(pId)}" title="${esc(pTip)}">
+              <span class="toc-code">${esc(pNum)}</span>
+              ${pHead ? `<span class="toc-text">${esc(pHead)}</span>` : ""}
             </button>
           </div>
           <div class="toc-children${pOpen ? "" : " collapsed"}" data-toc-children="${esc(pId)}">
@@ -787,7 +811,6 @@
           const chev = tocBody.querySelector(`[data-toc-toggle="${CSS.escape(uid)}"]`);
           if (chEl) chEl.classList.remove("collapsed");
           if (chev) {
-            chev.textContent = "▾";
             chev.setAttribute("aria-expanded", "true");
           }
         }
@@ -1250,7 +1273,7 @@
       return showIndex();
     }
 
-    if (e.target.closest("#toggle-toc-btn")) {
+    if (e.target.closest("#toggle-toc-btn") || e.target.closest("#toc-panel-close") || e.target.closest("#toc-reopen-tab")) {
       state.tocHidden = !state.tocHidden;
       const layout = document.getElementById("view-reader");
       if (layout) layout.classList.toggle("toc-hidden", state.tocHidden);
@@ -1270,7 +1293,6 @@
       const chEl = document.querySelector(`#toc-body [data-toc-children="${CSS.escape(uid)}"]`);
       const isOpen = state.tocExpanded.has(uid);
       if (chEl) chEl.classList.toggle("collapsed", !isOpen);
-      tocToggleEl.textContent = isOpen ? "▾" : "▸";
       tocToggleEl.setAttribute("aria-expanded", String(isOpen));
       return;
     }
