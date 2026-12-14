@@ -754,65 +754,7 @@ body {
   color: var(--muted);
 }
 
-/* Part / Section Navigation Toolbar (quiet, compact single-row) */
-.part-toolbar {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 7px 10px;
-  margin-bottom: 12px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-  align-items: center;
-}
-.part-select {
-  flex: 1;
-  min-width: 210px;
-  padding: 5px 9px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  font-size: 12.5px;
-  background: #fafcfb;
-  color: var(--ink);
-  transition: border-color 0.15s;
-}
-.part-select:focus {
-  outline: none;
-  border-color: var(--teal);
-  background: #fff;
-}
-.sec-jump-input {
-  width: 180px;
-  padding: 5px 9px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  font-size: 12.5px;
-  background: #fafcfb;
-  color: var(--ink);
-  transition: border-color 0.15s;
-}
-.sec-jump-input:focus {
-  outline: none;
-  border-color: var(--teal);
-  background: #fff;
-}
-.part-nav-btns { display: flex; gap: 5px; }
-.part-nav-btn {
-  border: 1px solid var(--line);
-  background: #fafcfb;
-  color: var(--ink-soft);
-  padding: 5px 9px;
-  border-radius: var(--radius);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: border-color 0.15s, color 0.15s, background 0.15s;
-}
-.part-nav-btn:hover:not(:disabled) { border-color: var(--teal); color: var(--teal); background: #fff; }
-.part-nav-btn:disabled { opacity: 0.36; cursor: default; }
-
-/* Unified Continuous HKLII-Style Statute Sheet */
+/* Unified Continuous Statute Sheet */
 .statute-sheet {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -1343,23 +1285,6 @@ mark.search-hit.active {
   line-height: 1.65;
 }
 .empty-sidebar strong { color: var(--ink-soft); }
-
-.breadcrumb-trail {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-  margin-bottom: 12px;
-  font-size: 11.5px;
-  color: var(--muted);
-}
-.crumb {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  padding: 1px 7px;
-  border-radius: 3px;
-  color: var(--ink-soft);
-}
 
 /* Sidebar Definition & Cross-Ref Cards */
 .def-card {

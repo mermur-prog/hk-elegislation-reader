@@ -23,7 +23,13 @@ Current Hong Kong legislation XML is published weekly by the Department of Justi
 python3 scripts/build_catalogue.py
 python3 scripts/fetch_all_hkel.py
 python3 scripts/build_all_chapters.py
-python3 scripts/upgrade_scoped_definitions.py
+python3 scripts/upgrade_database.py
+python3 scripts/fix_cross_cap_refs.py
+python3 scripts/clean_repealed_refs.py
+python3 scripts/extend_subclause_refs.py
+python3 scripts/validate_and_repair_refs.py
+python3 scripts/strict_qa_repair.py
+python3 scripts/normalize_formatting.py
 rm -rf .cache
 ```
 

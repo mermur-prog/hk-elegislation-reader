@@ -28,7 +28,7 @@
     childrenByParent.get(rec.parent).push(rec);
   }
 
-  // Dynamic cache for all 99 full official chapters: cap -> { data, matcherEn, matcherTc, enLookup, tcLookup }
+  // Dynamic cache for all 3,174 full official chapters: cap -> { data, matcherEn, matcherTc, enLookup, tcLookup }
   const chapterCache = new Map();
   const loadingChapters = new Set();
 
@@ -180,7 +180,6 @@
     lang: "both",  // 'both' | 'tc' | 'en'
     currentCap: null,
     currentPartIdx: 0,
-    secSearch: "",
     focusTarget: null, // { secId, tc, en } — stays highlighted until next click on main pane
     sidebarSectionKey: null, // e.g. "622:s619" — auto-clears only when switching sections
     sidebarStack: [],
@@ -407,7 +406,7 @@
     listEl.innerHTML = `<div class="index-sheet">${rowsHtml}</div>${moreBtn}`;
   }
 
-  // ==================== HKLII HANGING-INDENT CLAUSE RENDERER ====================
+  // ==================== HANGING-INDENT CLAUSE RENDERER ====================
   function lineMatchesFocus(line, term, lang) {
     if (!term) return false;
     const trimmed = line.trim();
@@ -504,21 +503,8 @@
     const ch = entry.data;
     const parts = ch.parts || [];
     const part = parts[state.currentPartIdx] || parts[0];
-    const sq = state.secSearch.trim().toLowerCase();
     const totalDefs = Object.keys(ch.definitions || {}).length;
-
-    let visibleSecIds = part ? part.sections : [];
-    if (sq) {
-      visibleSecIds = Object.values(ch.sections)
-        .filter(s =>
-          s.num.toLowerCase().includes(sq) ||
-          s.id.toLowerCase() === `s${sq}` ||
-          s.heading_tc.toLowerCase().includes(sq) ||
-          s.heading_en.toLowerCase().includes(sq)
-        )
-        .slice(0, 40)
-        .map(s => s.id);
-    }
+    const visibleSecIds = part ? part.sections : [];
 
     const kindBadge = ch.kind === "S"
       ? `附屬法例（主體 Cap. ${ch.parent}）`
@@ -553,7 +539,7 @@
     const gridClass = state.lang === "both" ? "sec-body-grid" : "sec-body-grid single";
     const rTc = part ? formatSectionRange(part, ch.sections, "tc") : "";
     const rEn = part ? formatSectionRange(part, ch.sections, "en") : "";
-    const partBanner = !sq && part ? `
+    const partBanner = part ? `
       <div class="statute-part-banner">
         <div class="statute-part-num">${state.lang === "en"
           ? `${esc(part.num_en)}${rEn ? ` (${esc(rEn)})` : ""}`
@@ -566,11 +552,7 @@
             ? esc(part.heading_tc)
             : `${esc(part.heading_tc)} <span style="font-weight:400;font-size:15px;color:var(--muted);">${esc(part.heading_en)}</span>`}</div>` : ""}
       </div>
-    ` : `
-      <div class="statute-part-banner">
-        <div class="statute-part-num">搜尋結果 · 符合「${esc(state.secSearch)}」（顯示 ${visibleSecIds.length} 條）</div>
-      </div>
-    `;
+    ` : "";
 
     const renderUnitBanner = (u, clsPrefix) => {
       if (!u) return "";
@@ -603,21 +585,19 @@
           const divId = entry.secToDiv.get(sid) || "";
           const subdivId = entry.secToSubdiv.get(sid) || "";
           let unitBanners = "";
-          if (!sq) {
-            if (divId && divId !== lastDivId) {
-              unitBanners += renderUnitBanner(ch.units && ch.units[divId], "div");
-              lastDivId = divId;
-              lastSubdivId = "";
-            } else if (!divId) {
-              lastDivId = "";
-              lastSubdivId = "";
-            }
-            if (subdivId && subdivId !== lastSubdivId) {
-              unitBanners += renderUnitBanner(ch.units && ch.units[subdivId], "subdiv");
-              lastSubdivId = subdivId;
-            } else if (!subdivId) {
-              lastSubdivId = "";
-            }
+          if (divId && divId !== lastDivId) {
+            unitBanners += renderUnitBanner(ch.units && ch.units[divId], "div");
+            lastDivId = divId;
+            lastSubdivId = "";
+          } else if (!divId) {
+            lastDivId = "";
+            lastSubdivId = "";
+          }
+          if (subdivId && subdivId !== lastSubdivId) {
+            unitBanners += renderUnitBanner(ch.units && ch.units[subdivId], "subdiv");
+            lastSubdivId = subdivId;
+          } else if (!subdivId) {
+            lastSubdivId = "";
           }
           const isSecFocus = state.focusTarget && state.focusTarget.secId === sec.id && !state.focusTarget.tc && !state.focusTarget.en;
           const numClean = sec.num.replace(/\.$/, "");
@@ -1419,7 +1399,6 @@
     const isNewCap = state.currentCap !== cap;
     state.view = "reader";
     state.currentCap = cap;
-    state.secSearch = "";
     state.focusTarget = secId
       ? { secId, tc: (focusInfo && focusInfo.tc) || "", en: (focusInfo && focusInfo.en) || "" }
       : null;
@@ -1529,7 +1508,7 @@
     if (existingIdx !== -1) {
       return pulseSidebarCard(existingIdx);
     }
-    // If referencing a section/unit in another one of our 99 full chapters, lazy-load it on the fly!
+    // If referencing a section/unit in another full chapter, lazy-load it on the fly!
     const colonIdx = refKey.indexOf(":");
     const targetCap = colonIdx > 0 ? refKey.slice(0, colonIdx) : "";
     if (targetCap && targetCap !== "cap" && targetCap !== "href" && FULL_CHAPTERS[targetCap] && !chapterCache.has(targetCap)) {
@@ -1582,7 +1561,6 @@
         state.tocManualExpanded.add(pId);
       }
       state.currentPartIdx = pIdx;
-      state.secSearch = "";
       state.sidebarStack = [];
       state.sidebarSectionKey = null;
       renderReader();
@@ -1596,9 +1574,8 @@
       const pIdx = Number(tocUnitEl.dataset.tocPartIdx);
       state.tocManualCollapsed.delete(uid);
       state.tocManualExpanded.add(uid);
-      if (state.currentPartIdx !== pIdx || state.secSearch) {
+      if (state.currentPartIdx !== pIdx) {
         state.currentPartIdx = pIdx;
-        state.secSearch = "";
         state.sidebarStack = [];
         state.sidebarSectionKey = null;
         renderReader();
@@ -1616,9 +1593,8 @@
     if (tocSecEl) {
       const sid = tocSecEl.dataset.tocSec;
       const pIdx = Number(tocSecEl.dataset.tocPartIdx);
-      if (state.currentPartIdx !== pIdx || state.secSearch) {
+      if (state.currentPartIdx !== pIdx) {
         state.currentPartIdx = pIdx;
-        state.secSearch = "";
         state.sidebarStack = [];
         state.sidebarSectionKey = null;
         renderReader();
