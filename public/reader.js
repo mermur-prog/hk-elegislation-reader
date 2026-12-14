@@ -184,10 +184,16 @@
     focusTarget: null, // { secId, tc, en } — stays highlighted until next click on main pane
     sidebarSectionKey: null, // e.g. "622:s619" — auto-clears only when switching sections
     sidebarStack: [],
-    tocExpanded: new Set(), // expanded unit IDs in left Ordinance TOC (e.g. "P10", "P10:D1", "P10:D1:SD1")
+    tocManualExpanded: new Set(), // branches explicitly opened by clicking in TOC (stay open until manually folded)
+    tocAutoExpanded: new Set(),   // branches opened solely by scroll-spy (auto-fold when scrolled past)
+    tocManualCollapsed: new Set(), // branches user explicitly folded while active
     tocHidden: false,
     activeTocSecId: null,
   };
+
+  function isTocOpen(uid) {
+    return state.tocManualExpanded.has(uid) || state.tocAutoExpanded.has(uid);
+  }
 
   function compareCap(a, b) {
     const parse = (c) => {
@@ -693,7 +699,7 @@
 
     const html = entry.tocTree.map(({ part, partIdx, nodes }) => {
       const pId = part.id;
-      const pOpen = state.tocExpanded.has(pId);
+      const pOpen = isTocOpen(pId);
       const pNum = state.lang === "en" ? part.num_en : part.num_tc;
       const pHead = state.lang === "en" ? part.heading_en : (part.heading_tc || part.heading_en);
       const pRange = formatSectionRange(part, ch.sections, state.lang === "en" ? "en" : "tc");
@@ -706,7 +712,7 @@
         // Division node
         const dId = node.id;
         const dUnit = node.unit;
-        const dOpen = state.tocExpanded.has(dId);
+        const dOpen = isTocOpen(dId);
         const dNum = state.lang === "en" ? dUnit.num_en : dUnit.num_tc;
         const dHead = state.lang === "en" ? dUnit.heading_en : (dUnit.heading_tc || dUnit.heading_en);
         const dRange = formatSectionRange(dUnit, ch.sections, state.lang === "en" ? "en" : "tc");
@@ -719,7 +725,7 @@
           // Subdivision node
           const sdId = child.id;
           const sdUnit = child.unit;
-          const sdOpen = state.tocExpanded.has(sdId);
+          const sdOpen = isTocOpen(sdId);
           const sdNum = state.lang === "en" ? sdUnit.num_en : sdUnit.num_tc;
           const sdHead = state.lang === "en" ? sdUnit.heading_en : (sdUnit.heading_tc || sdUnit.heading_en);
           const sdRange = formatSectionRange(sdUnit, ch.sections, state.lang === "en" ? "en" : "tc");
@@ -775,6 +781,20 @@
     tocBody.innerHTML = html;
   }
 
+  function syncTocDomExpanded() {
+    const tocBody = document.getElementById("toc-body");
+    if (!tocBody) return;
+    tocBody.querySelectorAll("[data-toc-children]").forEach(chEl => {
+      const uid = chEl.dataset.tocChildren;
+      const open = isTocOpen(uid);
+      chEl.classList.toggle("collapsed", !open);
+    });
+    tocBody.querySelectorAll("[data-toc-toggle]").forEach(chev => {
+      const uid = chev.dataset.tocToggle;
+      chev.setAttribute("aria-expanded", String(isTocOpen(uid)));
+    });
+  }
+
   let spyRaf = 0;
   function updateScrollSpy(autoReveal = true) {
     if (state.view !== "reader" || !state.currentCap) return;
@@ -801,19 +821,30 @@
     const tocBody = document.getElementById("toc-body");
     if (!tocBody) return;
 
-    // Auto-expand active branch in DOM if requested (so user sees where they scrolled)
+    // Smart auto-fold: branches opened solely by scrolling fold back once scrolled past,
+    // while branches manually opened by the user stay open until manually folded!
+    const activeAncestors = new Set([partId, divId, subdivId].filter(Boolean));
+    for (const uid of Array.from(state.tocManualCollapsed)) {
+      if (!activeAncestors.has(uid)) {
+        state.tocManualCollapsed.delete(uid);
+      }
+    }
     if (autoReveal) {
-      for (const uid of [partId, divId, subdivId]) {
-        if (!uid) continue;
-        if (!state.tocExpanded.has(uid)) {
-          state.tocExpanded.add(uid);
-          const chEl = tocBody.querySelector(`[data-toc-children="${CSS.escape(uid)}"]`);
-          const chev = tocBody.querySelector(`[data-toc-toggle="${CSS.escape(uid)}"]`);
-          if (chEl) chEl.classList.remove("collapsed");
-          if (chev) {
-            chev.setAttribute("aria-expanded", "true");
-          }
+      const nextAuto = new Set();
+      for (const uid of activeAncestors) {
+        if (!state.tocManualExpanded.has(uid) && !state.tocManualCollapsed.has(uid)) {
+          nextAuto.add(uid);
         }
+      }
+      let autoChanged = nextAuto.size !== state.tocAutoExpanded.size;
+      if (!autoChanged) {
+        for (const uid of nextAuto) {
+          if (!state.tocAutoExpanded.has(uid)) { autoChanged = true; break; }
+        }
+      }
+      if (autoChanged) {
+        state.tocAutoExpanded = nextAuto;
+        syncTocDomExpanded();
       }
     }
 
@@ -1160,7 +1191,9 @@
       ? { secId, tc: (focusInfo && focusInfo.tc) || "", en: (focusInfo && focusInfo.en) || "" }
       : null;
     if (isNewCap) {
-      state.tocExpanded = new Set();
+      state.tocManualExpanded = new Set();
+      state.tocAutoExpanded = new Set();
+      state.tocManualCollapsed = new Set();
       state.activeTocSecId = null;
     }
 
@@ -1180,15 +1213,11 @@
         const pid = entry.data.sections[secId].part;
         const pIdx = entry.data.parts.findIndex(p => p.id === pid);
         state.currentPartIdx = pIdx >= 0 ? pIdx : 0;
-        if (pid) state.tocExpanded.add(pid);
-        const did = entry.secToDiv.get(secId);
-        if (did) state.tocExpanded.add(did);
-        const sdid = entry.secToSubdiv.get(secId);
-        if (sdid) state.tocExpanded.add(sdid);
+        state.tocAutoExpanded = new Set([pid, entry.secToDiv.get(secId), entry.secToSubdiv.get(secId)].filter(Boolean));
       } else {
         state.currentPartIdx = 0;
         if (entry && entry.data.parts && entry.data.parts[0]) {
-          state.tocExpanded.add(entry.data.parts[0].id);
+          state.tocAutoExpanded = new Set([entry.data.parts[0].id]);
         }
       }
     }
@@ -1281,27 +1310,34 @@
     }
 
     if (e.target.closest("#toc-collapse-all")) {
-      state.tocExpanded.clear();
-      return renderLeftToc(state.currentCap);
+      state.tocManualExpanded.clear();
+      state.tocAutoExpanded.clear();
+      state.tocManualCollapsed.clear();
+      return syncTocDomExpanded();
     }
 
     const tocToggleEl = e.target.closest("[data-toc-toggle]");
     if (tocToggleEl) {
       const uid = tocToggleEl.dataset.tocToggle;
-      if (state.tocExpanded.has(uid)) state.tocExpanded.delete(uid);
-      else state.tocExpanded.add(uid);
-      const chEl = document.querySelector(`#toc-body [data-toc-children="${CSS.escape(uid)}"]`);
-      const isOpen = state.tocExpanded.has(uid);
-      if (chEl) chEl.classList.toggle("collapsed", !isOpen);
-      tocToggleEl.setAttribute("aria-expanded", String(isOpen));
-      return;
+      if (isTocOpen(uid)) {
+        state.tocManualExpanded.delete(uid);
+        state.tocAutoExpanded.delete(uid);
+        state.tocManualCollapsed.add(uid);
+      } else {
+        state.tocManualCollapsed.delete(uid);
+        state.tocManualExpanded.add(uid);
+      }
+      return syncTocDomExpanded();
     }
 
     const tocPartEl = e.target.closest("[data-toc-part]");
     if (tocPartEl) {
       const pIdx = Number(tocPartEl.dataset.tocPart);
       const pId = tocPartEl.dataset.tocPartId;
-      if (pId) state.tocExpanded.add(pId);
+      if (pId) {
+        state.tocManualCollapsed.delete(pId);
+        state.tocManualExpanded.add(pId);
+      }
       state.currentPartIdx = pIdx;
       state.secSearch = "";
       state.sidebarStack = [];
@@ -1315,7 +1351,8 @@
     if (tocUnitEl) {
       const uid = tocUnitEl.dataset.tocUnit;
       const pIdx = Number(tocUnitEl.dataset.tocPartIdx);
-      state.tocExpanded.add(uid);
+      state.tocManualCollapsed.delete(uid);
+      state.tocManualExpanded.add(uid);
       if (state.currentPartIdx !== pIdx || state.secSearch) {
         state.currentPartIdx = pIdx;
         state.secSearch = "";
@@ -1323,6 +1360,8 @@
         state.sidebarSectionKey = null;
         renderReader();
         renderSidebar();
+      } else {
+        syncTocDomExpanded();
       }
       const target = document.getElementById(`unit-${uid}`);
       if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });

@@ -935,25 +935,29 @@ body {
   vertical-align: super;
 }
 
-/* Cross-Reference Links: Editorial Underline-Chip (Restrained, Non-Bulky) */
+/* Cross-Reference Links: Exact-Size Inline Legal Reference (Zero Baseline Shift) */
 .xref-link {
-  display: inline-block;
+  display: inline;
   color: var(--blue);
-  background: var(--blue-soft);
-  padding: 0 5px;
-  margin: 1px 0;
+  background: rgba(21, 87, 168, 0.065);
+  padding: 0 2px;
   border-radius: 3px;
-  font-size: 0.92em;
-  line-height: 1.48;
+  font-size: inherit;
+  line-height: inherit;
   font-weight: 500;
   cursor: pointer;
-  border-bottom: 1px solid #b5cfe6;
-  transition: background 0.14s, color 0.14s;
+  text-decoration: underline;
+  text-decoration-color: rgba(21, 87, 168, 0.42);
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.25px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  transition: background 0.14s, color 0.14s, text-decoration-color 0.14s;
 }
 .xref-link:hover {
-  background: var(--blue);
-  color: #ffffff;
-  border-bottom-color: var(--blue);
+  background: rgba(21, 87, 168, 0.15);
+  color: #0e4282;
+  text-decoration-color: #0e4282;
 }
 
 .notice-card {

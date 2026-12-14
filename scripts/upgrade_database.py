@@ -378,13 +378,32 @@ EN_SEC_MULTI_RE = re.compile(
 
 TC_SUBDIV_DIV_PART_RE = re.compile(r"第\s*([0-9A-Za-z]+)\s*部\s*第\s*([0-9]+[A-Z]*)\s*分部\s*第\s*([0-9]+[A-Z]*)\s*次分部")
 TC_DIV_PART_RE = re.compile(r"第\s*([0-9A-Za-z]+)\s*部\s*第\s*([0-9]+[A-Z]*)\s*分部")
-TC_PART_RE = re.compile(r"(?<!》)(?<!章)第\s*([0-9]+[A-Z]*|[IVX]+[A-Z]*)\s*部")
+TC_PART_RE = re.compile(r"(?<!》)(?<!章)(?<!附表[0-9])(?<!附表[0-9A-Z])第\s*([0-9]+[A-Z]*|[IVX]+[A-Z]*)\s*部")
 TC_SCH_RE = re.compile(r"(?<!》)(?<!章)附表\s*([0-9]+[A-Z]*)")
 TC_REL_SUBDIV_RE = re.compile(r"第\s*([0-9]+[A-Z]*)\s*次分部")
-TC_REL_DIV_RE = re.compile(r"第\s*([0-9]+[A-Z]*)\s*分部")
+TC_REL_DIV_RE = re.compile(r"(?<!部)第\s*([0-9]+[A-Z]*)\s*分部")
 TC_CAP_RE = re.compile(r"第\s*([0-9]+[A-Z]*)\s*章")
 TC_SEC_SINGLE_RE = re.compile(r"(?<!》)(?<!章)(?<!條例)(第\s*([0-9]+[A-Z]*)\s*(?:\([^)]+\))*\s*條)")
 TC_SEC_MULTI_RE = re.compile(r"(?<!》)(?<!章)(?<!條例)第\s*([0-9]+[A-Z]*(?:\([^)]+\))*(?:\s*(?:、|及|或|至)\s*[0-9]+[A-Z]*(?:\([^)]+\))*)+)\s*條")
+
+# Continuation lists immediately following an ALREADY-tagged [[ref:...]] token:
+# e.g. [[ref:622:s500|section 500]], 501, 502 or 503
+#      [[ref:622:sch1|附表1]]、2、3或7
+#      [[ref:622:P11:D2:SD1|Subdivision 1]] or 2
+CONT_EN_SEC_RE = re.compile(
+    r"(\[\[ref:([^:]+):s[0-9A-Za-z]+\|[^\]]+\]\])((?:\s*(?:,|and|or|to)\s*[0-9]+[A-Z]*(?:\([^)]+\))*)+)"
+)
+CONT_TC_SEC_RE = re.compile(
+    r"(\[\[ref:([^:]+):s[0-9A-Za-z]+\|[^\]]+\]\])((?:\s*(?:、|及|或|至)\s*[0-9]+[A-Z]*(?:\([^)]+\))*)+(?:\s*條)?)"
+)
+CONT_UNIT_EN_RE = re.compile(
+    r"(\[\[ref:([^:]+):(P[0-9A-Za-z]+(?::D[0-9A-Za-z]+(?::SD[0-9A-Za-z]+)?)?|sch[0-9A-Za-z]+)\|[^\]]+\]\])"
+    r"((?:\s*(?:,|and|or|to)\s*[0-9A-Za-z]+)+)"
+)
+CONT_UNIT_TC_RE = re.compile(
+    r"(\[\[ref:([^:]+):(P[0-9A-Za-z]+(?::D[0-9A-Za-z]+(?::SD[0-9A-Za-z]+)?)?|sch[0-9A-Za-z]+)\|[^\]]+\]\])"
+    r"((?:\s*(?:、|及|或|至)\s*[0-9A-Za-z]+)+)"
+)
 
 
 def apply_outside_refs(text: str, fn) -> str:
@@ -524,6 +543,54 @@ def enrich_text_refs(
         text = apply_outside_refs(text, lambda s: TC_SEC_SINGLE_RE.sub(
             lambda m: tag(f"{cap}:s{m.group(2)}", m.group(1)) if f"s{m.group(2)}" in valid_secs else m.group(0), s
         ))
+
+    # 9. Continuation lists immediately following an existing [[ref:...]] tag
+    #    e.g. "[[ref:622:s500|section 500]], 501, 502 or 503" -> tag 501, 502, 503 too!
+    def repl_cont_sec(m):
+        head, ref_cap, tail = m.group(1), m.group(2), m.group(3)
+        if ref_cap != cap:
+            return m.group(0)
+        def repl_num(nm):
+            num = nm.group(1)
+            sid = f"s{num}"
+            return tag(f"{cap}:{sid}", nm.group(0)) if sid in valid_secs else nm.group(0)
+        new_tail = re.sub(r"\b([0-9]+[A-Z]*)(?:\([^)]+\))*", repl_num, tail) if lang == "en" else re.sub(r"([0-9]+[A-Z]*)(?:\([^)]+\))*", repl_num, tail)
+        return head + new_tail
+
+    def repl_cont_unit(m):
+        head, ref_cap, uid, tail = m.group(1), m.group(2), m.group(3), m.group(4)
+        if ref_cap != cap:
+            return m.group(0)
+        def resolve_sibling(tok: str) -> str | None:
+            t_up = tok.upper()
+            if uid.startswith("sch"):
+                return sch_lookup.get(t_up)
+            if ":SD" in uid:
+                base = uid.rsplit(":SD", 1)[0]
+                cand = f"{base}:SD{t_up}"
+                return cand if cand in valid_units else None
+            if ":D" in uid:
+                base = uid.rsplit(":D", 1)[0]
+                cand = f"{base}:D{t_up}"
+                return cand if cand in valid_units else None
+            if uid.startswith("P"):
+                return part_lookup.get(t_up)
+            return None
+        def repl_tok(nm):
+            tok = nm.group(1)
+            if tok.lower() in ("and", "or", "to"):
+                return nm.group(0)
+            sib = resolve_sibling(tok)
+            return tag(f"{cap}:{sib}", nm.group(0)) if sib else nm.group(0)
+        new_tail = re.sub(r"\b([0-9A-Za-z]+)\b", repl_tok, tail) if lang == "en" else re.sub(r"([0-9A-Za-z]+)", repl_tok, tail)
+        return head + new_tail
+
+    if lang == "en":
+        text = CONT_EN_SEC_RE.sub(repl_cont_sec, text)
+        text = CONT_UNIT_EN_RE.sub(repl_cont_unit, text)
+    else:
+        text = CONT_TC_SEC_RE.sub(repl_cont_sec, text)
+        text = CONT_UNIT_TC_RE.sub(repl_cont_unit, text)
 
     return text, added
 
