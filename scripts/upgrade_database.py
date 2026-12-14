@@ -261,8 +261,8 @@ def extract_scoped_defs(ch: dict, sec_to_div: dict[str, str], sec_to_subdiv: dic
             if tc_match and final_scope == "ordinance" and tc_match[2] != "ordinance":
                 final_scope, final_scope_id = tc_match[2], tc_match[3]
 
-            # Special rule: Cap. 571 Schedule 1 s1A/s1B are ordinance-wide interpretation
-            if cap == "571" and str(part_id).lower() == "sch1" and sid in ("s1", "s1A", "s1B"):
+            # Special rule: Cap. 571 Schedule 1 s1/s1A/s1B are ordinance-wide interpretation
+            if cap == "571" and str(part_id).lower() == "sch1" and sid in ("s1", "s1A", "s1B", "sch1:s1", "sch1:s1A", "sch1:s1B"):
                 final_scope, final_scope_id = "ordinance", ""
 
             scope_tag = f"{final_scope}:{final_scope_id}" if final_scope_id else final_scope
@@ -442,7 +442,53 @@ def enrich_text_refs(
         added += 1
         return f"[[ref:{ref_key}|{label}]]"
 
+    # 0. Schedule-qualified section & part references FIRST (prevents main-body collision!):
+    #    e.g. "section 63(2), 64(2), 65(2) or 66(2) of Schedule 11" -> sch11:s63, sch11:s64, ...
+    #    e.g. "附表11第63(2)、64(2)、65(2)或66(2)條" -> sch11:s63, sch11:s64, ...
+    #    Also repairs any pre-existing XML [[ref:cap:s63|section 63... of Schedule 11]] -> cap:sch11:s63!
+    cap_esc = re.escape(cap)
+    is_in_sch = str(part_id).lower().startswith("sch")
+
+    def resolve_sec_id(num: str, explicit_sch: str = "") -> str | None:
+        if explicit_sch:
+            cand = f"{explicit_sch}:s{num}"
+            return cand if cand in valid_secs else None
+        if is_in_sch:
+            cand = f"{part_id}:s{num}"
+            if cand in valid_secs:
+                return cand
+        return f"s{num}" if f"s{num}" in valid_secs else None
+
     if lang == "en":
+        # Repair pre-existing XML refs like [[ref:622:s63|section 63(2), 64(2) of Schedule 11]]
+        text = re.sub(
+            rf"\[\[ref:{cap_esc}:s([0-9]+[A-Z]*)\|([^\]]*?\bof\s+Schedule\s+([0-9]+[A-Z]*)\b[^\]]*)\]\]",
+            lambda m: (
+                f"[[ref:{cap}:{sch_lookup[m.group(3).upper()]}:s{m.group(1)}|{m.group(2)}]]"
+                if m.group(3).upper() in sch_lookup and f"{sch_lookup[m.group(3).upper()]}:s{m.group(1)}" in valid_secs
+                else m.group(0)
+            ),
+            text,
+            flags=re.I,
+        )
+        # Match plain-text "section(s) X, Y or Z of Schedule S"
+        en_sch_sec_re = re.compile(
+            rf"\b(sections?|ss?\.?)\s+([0-9]+[A-Z]*{EN_SUB_CHAIN}(?:\s*(?:,|and|or|to)\s*[0-9]+[A-Z]*{EN_SUB_CHAIN})*)\s+of\s+Schedule\s+([0-9]+[A-Z]*)\b",
+            re.I,
+        )
+        def repl_en_sch_sec(m):
+            prefix, body, s_tok = m.group(1), m.group(2), m.group(3).upper()
+            sch_id = sch_lookup.get(s_tok)
+            if not sch_id:
+                return m.group(0)
+            def repl_n(nm):
+                sid = resolve_sec_id(nm.group(1), sch_id)
+                return tag(f"{cap}:{sid}", nm.group(0)) if sid else nm.group(0)
+            new_body = re.sub(rf"(?<!\()\b([0-9]+[A-Z]*){EN_SUB_CHAIN}(?!\))", repl_n, body)
+            sch_tag = tag(f"{cap}:{sch_id}", f"Schedule {m.group(3)}") if sch_id in valid_units else f"Schedule {m.group(3)}"
+            return f"{prefix} {new_body} of {sch_tag}"
+        text = apply_outside_refs(text, lambda s: en_sch_sec_re.sub(repl_en_sch_sec, s))
+
         # 1. Subdivision of Division of Part
         text = apply_outside_refs(text, lambda s: EN_SUBDIV_DIV_PART_RE.sub(
             lambda m: (
@@ -485,18 +531,49 @@ def enrich_text_refs(
             prefix = m.group(1)
             body = m.group(2)
             def repl_num(nm):
-                num = nm.group(1)
-                sid = f"s{num}"
-                return tag(f"{cap}:{sid}", nm.group(0)) if sid in valid_secs else nm.group(0)
-            new_body = re.sub(r"\b([0-9]+[A-Z]*)(?:\([^)]+\))*", repl_num, body)
+                sid = resolve_sec_id(nm.group(1))
+                return tag(f"{cap}:{sid}", nm.group(0)) if sid else nm.group(0)
+            new_body = re.sub(r"(?<!\()\b([0-9]+[A-Z]*)(?:\([^)]+\))*(?!\))", repl_num, body)
             return f"{prefix} {new_body}"
         text = apply_outside_refs(text, lambda s: EN_SEC_MULTI_RE.sub(repl_en_multi, s))
         # 8. Single section: "section 98" / "s. 56(2)"
         text = apply_outside_refs(text, lambda s: EN_SEC_SINGLE_RE.sub(
-            lambda m: tag(f"{cap}:s{m.group(2)}", m.group(1)) if f"s{m.group(2)}" in valid_secs else m.group(0), s
+            lambda m: tag(f"{cap}:{resolve_sec_id(m.group(2))}", m.group(1)) if resolve_sec_id(m.group(2)) else m.group(0), s
         ))
     else:
         # TC
+        # 0. Schedule-qualified TC refs FIRST: "附表11第63(2)、64(2)條" -> sch11:s63, sch11:s64
+        tc_sch_sec_re = re.compile(
+            rf"附表\s*([0-9]+[A-Z]*)\s*第\s*([0-9]+[A-Z]*{TC_SUB_CHAIN}(?:\s*(?:、|及|或|至)\s*(?:第\s*)?[0-9]+[A-Z]*{TC_SUB_CHAIN})*)\s*條"
+        )
+        tc_item_re_sch = re.compile(rf"(?:第\s*)?([0-9]+[A-Z]*){TC_SUB_CHAIN}")
+        def repl_tc_sch_sec(m):
+            s_tok, body = m.group(1).upper(), m.group(2)
+            sch_id = sch_lookup.get(s_tok)
+            if not sch_id:
+                return m.group(0)
+            sch_head = tag(f"{cap}:{sch_id}", f"附表{m.group(1)}") if sch_id in valid_units else f"附表{m.group(1)}"
+            matches = list(tc_item_re_sch.finditer(body))
+            if not matches:
+                return m.group(0)
+            out_parts = []
+            pos = 0
+            for idx, im in enumerate(matches):
+                if im.start() > pos:
+                    out_parts.append(body[pos:im.start()])
+                sid = resolve_sec_id(im.group(1), sch_id)
+                span_txt = im.group(0)
+                if idx == 0:
+                    span_txt = "第" + span_txt
+                if idx == len(matches) - 1:
+                    span_txt = span_txt + "條"
+                out_parts.append(tag(f"{cap}:{sid}", span_txt) if sid else span_txt)
+                pos = im.end()
+            if pos < len(body):
+                out_parts.append(body[pos:])
+            return sch_head + "".join(out_parts)
+        text = apply_outside_refs(text, lambda s: tc_sch_sec_re.sub(repl_tc_sch_sec, s))
+
         # 1. 第X部第Y分部第Z次分部
         text = apply_outside_refs(text, lambda s: TC_SUBDIV_DIV_PART_RE.sub(
             lambda m: (
@@ -544,21 +621,21 @@ def enrich_text_refs(
             if not matches:
                 return full
             if len(matches) == 1:
-                sid = f"s{matches[0].group(1)}"
-                return tag(f"{cap}:{sid}", full) if sid in valid_secs else full
+                sid = resolve_sec_id(matches[0].group(1))
+                return tag(f"{cap}:{sid}", full) if sid else full
             # Multiple sections in one chain: wrap each section's exact span cleanly!
             out_parts = []
             pos = 0
             for idx, im in enumerate(matches):
                 if im.start() > pos:
                     out_parts.append(body[pos:im.start()])
-                sid = f"s{im.group(1)}"
+                sid = resolve_sec_id(im.group(1))
                 span_txt = im.group(0)
                 if idx == 0:
                     span_txt = "第" + span_txt
                 if idx == len(matches) - 1:
                     span_txt = span_txt + "條"
-                out_parts.append(tag(f"{cap}:{sid}", span_txt) if sid in valid_secs else span_txt)
+                out_parts.append(tag(f"{cap}:{sid}", span_txt) if sid else span_txt)
                 pos = im.end()
             if pos < len(body):
                 out_parts.append(body[pos:])

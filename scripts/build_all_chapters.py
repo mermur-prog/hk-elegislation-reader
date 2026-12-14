@@ -47,9 +47,15 @@ def clean_ws(s: str) -> str:
     return re.sub(r"[ \t\r\n]+", " ", s).strip()
 
 
-def extract_ref_target(el: ET.Element, label: str, cap: str, valid_units: set[str]) -> str:
+def extract_ref_target(el: ET.Element, label: str, cap: str, valid_units: set[str], cur_sch: str = "") -> str:
     href = (el.attrib.get("href") or "").strip()
     if href:
+        m_cap_sch_sec = re.search(r"/hk/cap([0-9A-Za-z]+)/(sch[0-9A-Za-z]+)/(s[0-9A-Za-z]+)", href, re.I)
+        if m_cap_sch_sec:
+            return f"{m_cap_sch_sec.group(1)}:{m_cap_sch_sec.group(2).lower()}:{m_cap_sch_sec.group(3)}"
+        m_cap_sch = re.search(r"/hk/cap([0-9A-Za-z]+)/(sch[0-9A-Za-z]+)(?:$|/)", href, re.I)
+        if m_cap_sch:
+            return f"{m_cap_sch.group(1)}:{m_cap_sch.group(2).lower()}"
         m_cap_sec = re.search(r"/hk/cap([0-9A-Za-z]+)/(s[0-9A-Za-z]+)", href)
         if m_cap_sec:
             return f"{m_cap_sec.group(1)}:{m_cap_sec.group(2)}"
@@ -57,6 +63,14 @@ def extract_ref_target(el: ET.Element, label: str, cap: str, valid_units: set[st
         if m_cap:
             return f"cap:{m_cap.group(1)}"
         return f"href:{href}"
+
+    # Schedule-qualified section references in label: "section 63 of Schedule 11" / "附表11第63條"
+    m_en_sch_sec = re.search(r"\b(?:section|sections|s\.|ss\.)\s*([0-9]+[A-Z]*)[^\n]{0,40}\bof\s+Schedule\s+([0-9]+[A-Z]*)\b", label, re.I)
+    if m_en_sch_sec:
+        return f"{cap}:sch{m_en_sch_sec.group(2).upper()}:s{m_en_sch_sec.group(1)}"
+    m_tc_sch_sec = re.search(r"附表\s*([0-9]+[A-Z]*)\s*第\s*([0-9]+[A-Z]*)\s*(?:\([^)]*\))?\s*條", label)
+    if m_tc_sch_sec:
+        return f"{cap}:sch{m_tc_sch_sec.group(1).upper()}:s{m_tc_sch_sec.group(2)}"
 
     if valid_units:
         m = re.search(r"\bSubdivision\s+([0-9]+[A-Z]*)\s+of\s+Division\s+([0-9]+[A-Z]*)\s+of\s+Part\s+([0-9]+[A-Z]*)\b", label, re.I)
@@ -74,6 +88,14 @@ def extract_ref_target(el: ET.Element, label: str, cap: str, valid_units: set[st
             uid = f"P{m.group(1).upper()}"
             if uid in valid_units:
                 return f"{cap}:{uid}"
+        m = re.search(r"\bSchedule\s+([0-9]+[A-Z]*)\b", label, re.I)
+        if m:
+            uid = f"sch{m.group(1).upper()}"
+            if uid in valid_units:
+                return f"{cap}:{uid}"
+            uid_low = f"sch{m.group(1).lower()}"
+            if uid_low in valid_units:
+                return f"{cap}:{uid_low}"
         m = re.search(r"第\s*([0-9]+[A-Z]*)\s*部\s*第\s*([0-9]+[A-Z]*)\s*分部\s*第\s*([0-9]+[A-Z]*)\s*次分部", label)
         if m:
             uid = f"P{m.group(1).upper()}:D{m.group(2).upper()}:SD{m.group(3).upper()}"
@@ -89,12 +111,21 @@ def extract_ref_target(el: ET.Element, label: str, cap: str, valid_units: set[st
             uid = f"P{m.group(1).upper()}"
             if uid in valid_units:
                 return f"{cap}:{uid}"
+        m = re.search(r"附表\s*([0-9]+[A-Z]*)", label)
+        if m:
+            for cand in (f"sch{m.group(1)}", f"sch{m.group(1).lower()}", f"sch{m.group(1).upper()}"):
+                if cand in valid_units:
+                    return f"{cap}:{cand}"
 
     m_en = re.search(r"\b(?:section|sections|s\.|ss\.|rule|rules|r\.|regulation|regulations|reg\.|order|article)\s*([0-9]+[A-Z]*)", label, re.I)
     if m_en:
+        if cur_sch and not re.search(r"\bof\s+(?:this|the)\s+Ordinance\b", label, re.I):
+            return f"{cap}:{cur_sch}:s{m_en.group(1)}"
         return f"{cap}:s{m_en.group(1)}"
     m_tc = re.search(r"第\s*([0-9]+[A-Z]*)\s*(?:\([^)]*\))?\s*條", label)
     if m_tc:
+        if cur_sch and "本條例" not in label:
+            return f"{cap}:{cur_sch}:s{m_tc.group(1)}"
         return f"{cap}:s{m_tc.group(1)}"
     return ""
 
@@ -174,16 +205,19 @@ def collect_units(root: ET.Element):
         return {}
     units = {}
 
-    def get_meta(el: ET.Element, fallback_num: str):
+    def get_meta(el: ET.Element, fallback_num: str, sch_prefix: str = ""):
         num_el = el.find("h:num", NS)
         head_el = el.find("h:heading", NS)
         num_txt = clean_ws("".join(num_el.itertext())) if num_el is not None else fallback_num
         head_txt = clean_ws("".join(head_el.itertext())) if head_el is not None else ""
         secs = []
         seen = set()
-        for s in el.iter(f"{{{NS_URI}}}section"):
-            sid = s.attrib.get("name") or s.attrib.get("temporalId") or s.attrib.get("id") or ""
-            if sid and sid not in seen:
+        for s in list(el.iter(f"{{{NS_URI}}}section")) + list(el.iter(f"{{{NS_URI}}}article")):
+            raw_sid = s.attrib.get("name") or s.attrib.get("temporalId") or s.attrib.get("id") or ""
+            if not raw_sid:
+                continue
+            sid = f"{sch_prefix}:{raw_sid}" if sch_prefix else raw_sid
+            if sid not in seen:
                 seen.add(sid)
                 secs.append(sid)
         return num_txt, head_txt, secs
@@ -194,38 +228,66 @@ def collect_units(root: ET.Element):
             pid = child.attrib.get("name") or child.attrib.get("id") or ""
             if not pid:
                 continue
-            p_num, p_head, p_secs = get_meta(child, pid)
+            sch_prefix = pid if tag == "schedule" else ""
+            p_num, p_head, p_secs = get_meta(child, pid, sch_prefix)
+            if not p_secs and tag == "schedule":
+                p_secs = [f"{pid}:body"]
             if p_secs:
                 units[pid] = {
                     "id": pid, "kind": tag, "part": pid,
                     "num": p_num, "heading": p_head, "sections": p_secs,
                 }
-            for div in child:
-                if local(div.tag) != "division":
-                    continue
-                d_name = div.attrib.get("name") or ""
-                if not d_name:
-                    continue
-                did = f"{pid}:{d_name}"
-                d_num, d_head, d_secs = get_meta(div, d_name)
-                if d_secs:
-                    units[did] = {
-                        "id": did, "kind": "division", "part": pid,
-                        "num": d_num, "heading": d_head, "sections": d_secs,
-                    }
-                for sub in div:
-                    if local(sub.tag) != "subdivision":
+            # Collect nested parts (inside schedules) and divisions/subdivisions
+            for sub_el in child:
+                stag = local(sub_el.tag)
+                if stag == "part" and tag == "schedule":
+                    sp_name = sub_el.attrib.get("name") or ""
+                    if not sp_name:
                         continue
-                    sd_name = sub.attrib.get("name") or ""
-                    if not sd_name:
-                        continue
-                    sdid = f"{did}:{sd_name}"
-                    sd_num, sd_head, sd_secs = get_meta(sub, sd_name)
-                    if sd_secs:
-                        units[sdid] = {
-                            "id": sdid, "kind": "subdivision", "part": pid,
-                            "num": sd_num, "heading": sd_head, "sections": sd_secs,
+                    spid = f"{pid}:{sp_name}"
+                    sp_num, sp_head, sp_secs = get_meta(sub_el, sp_name, sch_prefix)
+                    if sp_secs:
+                        units[spid] = {
+                            "id": spid, "kind": "division", "part": pid,
+                            "num": sp_num, "heading": sp_head, "sections": sp_secs,
                         }
+                    for div in sub_el:
+                        if local(div.tag) != "division":
+                            continue
+                        d_name = div.attrib.get("name") or ""
+                        if not d_name:
+                            continue
+                        did = f"{spid}:{d_name}"
+                        d_num, d_head, d_secs = get_meta(div, d_name, sch_prefix)
+                        if d_secs:
+                            units[did] = {
+                                "id": did, "kind": "subdivision", "part": pid,
+                                "num": d_num, "heading": d_head, "sections": d_secs,
+                            }
+                elif stag == "division":
+                    d_name = sub_el.attrib.get("name") or ""
+                    if not d_name:
+                        continue
+                    did = f"{pid}:{d_name}"
+                    d_num, d_head, d_secs = get_meta(sub_el, d_name, sch_prefix)
+                    if d_secs:
+                        units[did] = {
+                            "id": did, "kind": "division", "part": pid,
+                            "num": d_num, "heading": d_head, "sections": d_secs,
+                        }
+                    for sub in sub_el:
+                        if local(sub.tag) != "subdivision":
+                            continue
+                        sd_name = sub.attrib.get("name") or ""
+                        if not sd_name:
+                            continue
+                        sdid = f"{did}:{sd_name}"
+                        sd_num, sd_head, sd_secs = get_meta(sub, sd_name, sch_prefix)
+                        if sd_secs:
+                            units[sdid] = {
+                                "id": sdid, "kind": "subdivision", "part": pid,
+                                "num": sd_num, "heading": sd_head, "sections": sd_secs,
+                            }
     return units
 
 
@@ -233,6 +295,8 @@ def parse_xml_root(root: ET.Element, cap: str, valid_units: set[str], lang_hint:
     main = root.find("h:main", NS)
     if main is None:
         return [], {}, []
+
+    current_sch_id = ""
 
     def inline_text(el: ET.Element) -> str:
         parts: list[str] = []
@@ -242,7 +306,7 @@ def parse_xml_root(root: ET.Element, cap: str, valid_units: set[str], lang_hint:
             tag = local(child.tag)
             if tag == "ref":
                 label = clean_ws("".join(child.itertext()))
-                tgt = extract_ref_target(child, label, cap, valid_units)
+                tgt = extract_ref_target(child, label, cap, valid_units, current_sch_id)
                 if tgt and label:
                     parts.append(f"[[ref:{tgt}|{label}]]")
                 else:
@@ -348,13 +412,14 @@ def parse_xml_root(root: ET.Element, cap: str, valid_units: set[str], lang_hint:
     sections_by_id = {}
     defs_list = []
 
-    def process_section(sec: ET.Element, part_id: str):
-        sec_id = sec.attrib.get("name") or sec.attrib.get("temporalId") or sec.attrib.get("id") or ""
+    def process_section(sec: ET.Element, part_id: str, forced_sid: str = ""):
+        raw_sid = sec.attrib.get("name") or sec.attrib.get("temporalId") or sec.attrib.get("id") or ""
+        sec_id = forced_sid or raw_sid
         if not sec_id:
             return
         num_el = sec.find("h:num", NS)
         head_el = sec.find("h:heading", NS)
-        num_txt = clean_ws("".join(num_el.itertext())) if num_el is not None else sec_id
+        num_txt = clean_ws("".join(num_el.itertext())) if num_el is not None else raw_sid
         head_txt = clean_ws("".join(head_el.itertext())) if head_el is not None else ""
         status = sec.attrib.get("status", "operational")
         body = render_section_body(sec)
@@ -406,12 +471,30 @@ def parse_xml_root(root: ET.Element, cap: str, valid_units: set[str], lang_hint:
             head_el = child.find("h:heading", NS)
             p_num = clean_ws("".join(num_el.itertext())) if num_el is not None else pid
             p_head = clean_ws("".join(head_el.itertext())) if head_el is not None else ""
+            is_sch = (tag == "schedule")
+            current_sch_id = pid if is_sch else ""
             sec_ids = []
             for s in list(child.iter(f"{{{NS_URI}}}section")) + list(child.iter(f"{{{NS_URI}}}article")):
-                sid = s.attrib.get("name") or s.attrib.get("temporalId") or s.attrib.get("id") or ""
-                if sid and sid not in sections_by_id:
-                    process_section(s, pid)
+                raw_sid = s.attrib.get("name") or s.attrib.get("temporalId") or s.attrib.get("id") or ""
+                if not raw_sid:
+                    continue
+                sid = f"{pid}:{raw_sid}" if is_sch else raw_sid
+                if sid not in sections_by_id:
+                    process_section(s, pid, forced_sid=sid)
                     sec_ids.append(sid)
+            # Capture Schedules that have NO <section> children (e.g. tables, lists, forms, repealed schedules!)
+            if is_sch and not sec_ids:
+                body_sid = f"{pid}:body"
+                body_txt = render_section_body(child)
+                if not body_txt:
+                    body_txt = clean_ws(inline_text(child))
+                sections_by_id[body_sid] = {
+                    "id": body_sid, "part": pid, "num": p_num,
+                    "heading": p_head, "status": child.attrib.get("status", "operational"),
+                    "text": body_txt,
+                }
+                sec_ids.append(body_sid)
+            current_sch_id = ""
             if sec_ids:
                 parts_out.append({
                     "id": pid, "kind": tag, "num": p_num, "heading": p_head, "sections": sec_ids,

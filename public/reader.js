@@ -1097,9 +1097,13 @@
           const sec = tData.sections && tData.sections[targetId];
           if (sec) {
             const numClean = sec.num.replace(/\.$/, "");
+            const schUnit = sec.part && String(sec.part).toLowerCase().startsWith("sch") && tData.units && tData.units[sec.part];
+            const schPrefixEn = schUnit ? `${schUnit.num_en} ` : "";
+            const schPrefixTc = schUnit ? `${schUnit.num_tc} ` : "";
+            const isWholeSch = targetId.endsWith(":body");
             const secTitle = state.lang === "en"
-              ? `Cap. ${esc(prefix)} s. ${esc(numClean)} · ${esc(sec.heading_en)}`
-              : `Cap. ${esc(prefix)} 第 ${esc(numClean)} 條 · ${esc(sec.heading_tc)}`;
+              ? (isWholeSch ? `Cap. ${esc(prefix)} ${esc(schUnit ? schUnit.num_en : numClean)} · ${esc(sec.heading_en)}` : `Cap. ${esc(prefix)} ${esc(schPrefixEn)}s. ${esc(numClean)} · ${esc(sec.heading_en)}`)
+              : (isWholeSch ? `Cap. ${esc(prefix)} ${esc(schUnit ? schUnit.num_tc : numClean)} · ${esc(sec.heading_tc)}` : `Cap. ${esc(prefix)} ${esc(schPrefixTc)}第 ${esc(numClean)} 條 · ${esc(sec.heading_tc)}`);
             let secBody = "";
             if (state.lang === "tc") {
               secBody = `<div class="def-card-text">${renderClauseLines(sec.tc, "tc", prefix, "", l => formatChapterText(l, "tc", prefix, null, sec.id))}</div>`;
