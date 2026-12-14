@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="description" content="獨立開發的香港法例互動閱讀器，提供全港 3,174 章中英文條文、灰色虛線法定釋義側邊欄及交叉引用預覽。">
   <title>香港法例互動閱讀器 · Hong Kong e-Legislation Reader</title>
-  <link rel="stylesheet" href="reader.css?v=4">
+  <link rel="stylesheet" href="reader.css?v=5">
   <script defer src="catalogue-data.js"></script>
   <script defer src="titles.js"></script>
   <script defer src="chapters/manifest.js"></script>
-  <script defer src="reader.js?v=8"></script>
+  <script defer src="reader.js?v=9"></script>
 </head>
 <body>
   <header class="topbar">
@@ -74,13 +74,41 @@
 
     <main class="reader-main" id="reader-main"></main>
 
-    <aside class="right-pane" id="right-pane" aria-label="釋義及交叉引用側邊欄">
+    <aside class="right-pane" id="right-pane" aria-label="搜尋、釋義及交叉引用側邊欄">
       <div id="sidebar-resizer" class="sidebar-resizer" title="左右拖拉以調整側邊欄闊度" aria-label="調整側邊欄闊度"></div>
-      <div class="sidebar-head">
-        <h2>釋義及交叉引用側邊欄</h2>
-        <button id="clear-sidebar" class="clear-btn">清空</button>
-      </div>
-      <div id="sidebar-body" class="sidebar-body"></div>
+
+      <!-- Top Foldable Section: Full-Ordinance Keyword Search -->
+      <section class="sidebar-search-panel" id="sidebar-search-panel" aria-label="條例全文搜尋">
+        <div class="sidebar-section-head">
+          <button id="toggle-search-panel" class="sidebar-fold-btn" aria-expanded="true" title="展開或收起全文搜尋">
+            <svg class="fold-chev" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg>
+            <span id="search-panel-title">條例全文搜尋</span>
+          </button>
+          <span id="ord-search-count" class="search-count-badge hidden"></span>
+        </div>
+        <div id="search-panel-content" class="search-panel-content">
+          <div class="ord-search-bar">
+            <input id="ord-search-input" class="ord-search-input" type="search" placeholder="輸入關鍵字並按 Enter 搜尋整條條例..." autocomplete="off">
+            <div class="ord-search-nav">
+              <button id="ord-search-prev" class="search-nav-btn" title="上一個結果 (Shift+Enter)" aria-label="上一個結果" disabled>↑</button>
+              <button id="ord-search-next" class="search-nav-btn" title="下一個結果 (Enter)" aria-label="下一個結果" disabled>↓</button>
+            </div>
+          </div>
+          <div id="ord-search-results" class="ord-search-results hidden"></div>
+        </div>
+      </section>
+
+      <!-- Bottom Foldable Section: Definitions & Cross-References -->
+      <section class="sidebar-defs-panel" id="sidebar-defs-panel" aria-label="釋義及交叉引用">
+        <div class="sidebar-head">
+          <button id="toggle-defs-panel" class="sidebar-fold-btn" aria-expanded="true" title="展開或收起釋義及交叉引用">
+            <svg class="fold-chev" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg>
+            <h2 id="sidebar-defs-title">釋義及交叉引用側邊欄</h2>
+          </button>
+          <button id="clear-sidebar" class="clear-btn">清空</button>
+        </div>
+        <div id="sidebar-body" class="sidebar-body"></div>
+      </section>
     </aside>
   </div>
 

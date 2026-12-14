@@ -189,6 +189,12 @@
     tocManualCollapsed: new Set(), // branches user explicitly folded while active
     tocHidden: false,
     activeTocSecId: null,
+    // Full-ordinance keyword search inside right sidebar
+    ordSearchQuery: "",
+    ordSearchResults: [], // [{ partIdx, secId, secLabel, title, snippetHtml, hitCount }]
+    ordSearchActiveIdx: -1,
+    searchPanelOpen: true,
+    defsPanelOpen: true,
   };
 
   function isTocOpen(uid) {
@@ -248,16 +254,32 @@
     });
   }
 
+  function stripRefTags(raw) {
+    return String(raw || "").replace(/\[\[ref:[^|\]]+\|([^\]]+)\]\]/g, "$1");
+  }
+
+  function applySearchMarksToPlain(escapedText) {
+    const q = state.ordSearchQuery;
+    if (!q) return escapedText;
+    const rx = new RegExp(`(${escapeRegex(esc(q))})`, "gi");
+    return escapedText.replace(rx, `<mark class="search-hit">$1</mark>`);
+  }
+
   function formatChapterText(raw, lang, cap, excludeTermId = null, secId = null) {
     const escaped = esc(raw);
     const parts = escaped.split(/(\[\[ref:[^|\]]+\|[^\]]+\]\])/g);
-    return parts.map(seg => {
+    const rendered = parts.map(seg => {
       const m = seg.match(/^\[\[ref:([^|\]]+)\|([^\]]+)\]\]$/);
       if (m) {
-        return `<span class="xref-link" data-ref-key="${m[1]}" title="點擊於側邊欄預覽此引用" tabindex="0" role="button">${m[2]}</span>`;
+        const inner = state.ordSearchQuery ? applySearchMarksToPlain(m[2]) : m[2];
+        return `<span class="xref-link" data-ref-key="${m[1]}" title="點擊於側邊欄預覽此引用" tabindex="0" role="button">${inner}</span>`;
       }
-      return highlightDefinedTermsInPlain(seg, lang, cap, excludeTermId, secId);
+      const withDefs = highlightDefinedTermsInPlain(seg, lang, cap, excludeTermId, secId);
+      if (!state.ordSearchQuery) return withDefs;
+      // Highlight keyword only in text nodes outside HTML tags
+      return withDefs.replace(/(<[^>]+>)|([^<]+)/g, (full, tag, txt) => (tag ? tag : applySearchMarksToPlain(txt)));
     }).join("");
+    return rendered;
   }
 
   // ==================== VIEW 1: LEGISLATION INDEX ====================
@@ -520,30 +542,8 @@
         <div class="hint-bar">
           <span><span class="def-term" style="pointer-events:none;">灰色虛線</span>＝已定義詞語</span>
           <span><span class="def-term cross-cap" style="pointer-events:none;">灰色虛線↗</span>＝跨條例定義（主體條例／Cap. 1）</span>
-          <span><span class="xref-link" style="pointer-events:none;">藍色標籤</span>＝條文／部／跨法例交叉引用</span>
+          <span><span class="xref-link" style="pointer-events:none;">藍色底線</span>＝條文／部／附表／跨法例交叉引用</span>
         </div>
-      </div>
-
-      <div class="part-toolbar">
-        ${parts.length > 1 ? `
-          <select id="part-select" class="part-select" aria-label="選擇部或附表">
-            ${parts.map((p, idx) => {
-              const rTc = formatSectionRange(p, ch.sections, "tc");
-              const rEn = formatSectionRange(p, ch.sections, "en");
-              const optText = state.lang === "en"
-                ? `${p.num_en}${p.heading_en ? ` · ${p.heading_en}` : ""}${rEn ? ` (${rEn})` : ""}`
-                : `${p.num_tc}${p.heading_tc ? ` · ${p.heading_tc}` : ""}${rTc ? `（${rTc}）` : ""}`;
-              return `<option value="${idx}" ${idx === state.currentPartIdx ? "selected" : ""}>${esc(optText)}</option>`;
-            }).join("")}
-          </select>
-        ` : `<div style="flex:1;font-size:13.5px;font-weight:600;color:var(--teal);">${part ? `${esc(state.lang === "en" ? part.num_en : part.num_tc)}（${esc(formatSectionRange(part, ch.sections, state.lang === "en" ? "en" : "tc"))}）` : ""}</div>`}
-        <input id="sec-jump-input" class="sec-jump-input" type="search" value="${esc(state.secSearch)}" placeholder="跳至條文（如 2、16、619）...">
-        ${parts.length > 1 ? `
-          <div class="part-nav-btns">
-            <button class="part-nav-btn" id="prev-part" ${state.currentPartIdx <= 0 ? "disabled" : ""}>← 上一部</button>
-            <button class="part-nav-btn" id="next-part" ${state.currentPartIdx >= parts.length - 1 ? "disabled" : ""}>下一部 →</button>
-          </div>
-        ` : ""}
       </div>
     `;
 
@@ -910,9 +910,198 @@
     `;
   }
 
+  // ==================== FULL-ORDINANCE KEYWORD SEARCH (RIGHT SIDEBAR TOP) ====================
+  function renderSearchPanel() {
+    const panel = document.getElementById("sidebar-search-panel");
+    const titleEl = document.getElementById("search-panel-title");
+    const toggleBtn = document.getElementById("toggle-search-panel");
+    const inp = document.getElementById("ord-search-input");
+    const countEl = document.getElementById("ord-search-count");
+    const prevBtn = document.getElementById("ord-search-prev");
+    const nextBtn = document.getElementById("ord-search-next");
+    const resultsEl = document.getElementById("ord-search-results");
+    if (!panel || !resultsEl) return;
+
+    panel.classList.toggle("collapsed", !state.searchPanelOpen);
+    if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(state.searchPanelOpen));
+    if (titleEl) titleEl.textContent = state.lang === "en" ? "Search Ordinance" : "條例全文搜尋";
+    if (inp) {
+      inp.placeholder = state.lang === "en"
+        ? "Search entire ordinance (press Enter)..."
+        : "輸入關鍵字並按 Enter 搜尋整條條例...";
+      if (inp.value !== state.ordSearchQuery && document.activeElement !== inp) {
+        inp.value = state.ordSearchQuery;
+      }
+    }
+
+    const q = state.ordSearchQuery;
+    const res = state.ordSearchResults;
+    const hasResults = res.length > 0;
+    if (prevBtn) prevBtn.disabled = !hasResults;
+    if (nextBtn) nextBtn.disabled = !hasResults;
+
+    if (!q) {
+      if (countEl) countEl.classList.add("hidden");
+      resultsEl.classList.add("hidden");
+      resultsEl.innerHTML = "";
+      return;
+    }
+
+    const totalHits = res.reduce((acc, r) => acc + r.hitCount, 0);
+    if (countEl) {
+      countEl.classList.remove("hidden");
+      if (hasResults) {
+        countEl.textContent = state.lang === "en"
+          ? `${state.ordSearchActiveIdx + 1}/${res.length} (${totalHits} hits)`
+          : `${state.ordSearchActiveIdx + 1}/${res.length} 條 · 共 ${totalHits} 處`;
+      } else {
+        countEl.textContent = state.lang === "en" ? "0 matches" : "0 個結果";
+      }
+    }
+
+    resultsEl.classList.remove("hidden");
+    if (!hasResults) {
+      resultsEl.innerHTML = `<div class="search-empty-msg">${state.lang === "en"
+        ? `No matches for "${esc(q)}" in Cap. ${esc(state.currentCap)}.`
+        : `於第 ${esc(state.currentCap)} 章找不到「${esc(q)}」。`}</div>`;
+      return;
+    }
+
+    resultsEl.innerHTML = res.map((r, i) => `
+      <button class="search-result-item${i === state.ordSearchActiveIdx ? " active" : ""}" data-search-idx="${i}">
+        <div class="search-result-head">
+          <span class="search-result-sec">${esc(r.secLabel)}</span>
+          <span class="search-result-title">${esc(r.title)}</span>
+          <span class="search-result-hits">${r.hitCount}×</span>
+        </div>
+        <div class="search-result-snippet">${r.snippetHtml}</div>
+      </button>
+    `).join("");
+
+    const activeRow = resultsEl.querySelector(".search-result-item.active");
+    if (activeRow) activeRow.scrollIntoView({ block: "nearest" });
+  }
+
+  function buildSearchSnippet(plainText, q) {
+    const low = plainText.toLowerCase();
+    const idx = low.indexOf(q.toLowerCase());
+    if (idx === -1) return esc(plainText.slice(0, 96));
+    const start = Math.max(0, idx - 32);
+    const end = Math.min(plainText.length, idx + q.length + 58);
+    const prefix = start > 0 ? "…" : "";
+    const suffix = end < plainText.length ? "…" : "";
+    const slice = plainText.slice(start, end).replace(/\s+/g, " ");
+    const rx = new RegExp(`(${escapeRegex(esc(q))})`, "gi");
+    return prefix + esc(slice).replace(rx, `<mark class="search-hit">$1</mark>`) + suffix;
+  }
+
+  function runOrdinanceSearch(rawQuery) {
+    const q = String(rawQuery || "").trim();
+    state.ordSearchQuery = q;
+    state.ordSearchResults = [];
+    state.ordSearchActiveIdx = -1;
+
+    if (!q || !state.currentCap || !chapterCache.has(state.currentCap)) {
+      renderSearchPanel();
+      renderReader();
+      return;
+    }
+
+    const entry = chapterCache.get(state.currentCap);
+    const ch = entry.data;
+    const rx = new RegExp(escapeRegex(q), "gi");
+    const results = [];
+
+    (ch.parts || []).forEach((part, partIdx) => {
+      const schUnit = String(part.id || "").toLowerCase().startsWith("sch") ? part : null;
+      for (const sid of (part.sections || [])) {
+        const sec = ch.sections[sid];
+        if (!sec) continue;
+        const plainTc = stripRefTags(sec.tc || "");
+        const plainEn = stripRefTags(sec.en || "");
+        const headTc = sec.heading_tc || "";
+        const headEn = sec.heading_en || "";
+        const numClean = (sec.num || "").replace(/\.$/, "");
+
+        const tcMatches = (headTc + "\n" + plainTc).match(rx);
+        const enMatches = (headEn + "\n" + plainEn).match(rx);
+        const numMatch = numClean && numClean.toLowerCase() === q.toLowerCase();
+        const hitCount = (tcMatches ? tcMatches.length : 0) + (enMatches ? enMatches.length : 0) + (numMatch ? 1 : 0);
+        if (!hitCount) continue;
+
+        let secLabel = "";
+        if (sid.endsWith(":body") && schUnit) {
+          secLabel = state.lang === "en" ? schUnit.num_en : schUnit.num_tc;
+        } else {
+          const schPref = schUnit ? (state.lang === "en" ? `${schUnit.num_en} ` : `${schUnit.num_tc} `) : "";
+          secLabel = numClean === "全文" ? "全文" : (state.lang === "en" ? `${schPref}s. ${numClean}` : `${schPref}第${numClean}條`);
+        }
+
+        const title = state.lang === "en" ? (headEn || headTc) : (headTc || headEn);
+        // Prefer snippet in the language where the match actually occurred
+        let snippetSource = "";
+        if (state.lang === "en") {
+          snippetSource = (enMatches ? (plainEn || headEn) : (plainTc || headTc));
+        } else {
+          snippetSource = (tcMatches ? (plainTc || headTc) : (plainEn || headEn));
+        }
+        results.push({
+          partIdx,
+          secId: sid,
+          secLabel,
+          title,
+          snippetHtml: buildSearchSnippet(snippetSource, q),
+          hitCount,
+        });
+      }
+    });
+
+    state.ordSearchResults = results;
+    state.searchPanelOpen = true;
+    if (results.length > 0) {
+      navigateSearchResult(0);
+    } else {
+      renderSearchPanel();
+      renderReader();
+    }
+  }
+
+  function navigateSearchResult(idx) {
+    const res = state.ordSearchResults;
+    if (!res.length) return;
+    const len = res.length;
+    const nextIdx = ((idx % len) + len) % len;
+    state.ordSearchActiveIdx = nextIdx;
+    const item = res[nextIdx];
+
+    if (state.currentPartIdx !== item.partIdx) {
+      state.currentPartIdx = item.partIdx;
+    }
+    renderReader();
+    renderSearchPanel();
+
+    const secEl = document.getElementById(`sec-${item.secId}`);
+    if (secEl) {
+      document.querySelectorAll("#reader-main mark.search-hit.active").forEach(m => m.classList.remove("active"));
+      const firstHit = secEl.querySelector("mark.search-hit");
+      if (firstHit) {
+        firstHit.classList.add("active");
+        firstHit.scrollIntoView({ behavior: "instant", block: "center" });
+      } else {
+        secEl.scrollIntoView({ behavior: "instant", block: "start" });
+      }
+      requestAnimationFrame(() => updateScrollSpy(false));
+    }
+  }
+
   function renderSidebar() {
     const body = document.getElementById("sidebar-body");
-    const headTitle = document.querySelector(".sidebar-head h2");
+    const defsPanel = document.getElementById("sidebar-defs-panel");
+    const defsToggle = document.getElementById("toggle-defs-panel");
+    const headTitle = document.getElementById("sidebar-defs-title") || document.querySelector(".sidebar-head h2");
+    if (defsPanel) defsPanel.classList.toggle("collapsed", !state.defsPanelOpen);
+    if (defsToggle) defsToggle.setAttribute("aria-expanded", String(state.defsPanelOpen));
+    renderSearchPanel();
     if (headTitle) {
       let scopeLabel = "";
       if (state.sidebarSectionKey && state.sidebarStack.length) {
@@ -1199,6 +1388,9 @@
       state.tocAutoExpanded = new Set();
       state.tocManualCollapsed = new Set();
       state.activeTocSecId = null;
+      state.ordSearchQuery = "";
+      state.ordSearchResults = [];
+      state.ordSearchActiveIdx = -1;
     }
 
     document.getElementById("view-index").classList.add("hidden");
@@ -1260,6 +1452,7 @@
 
   function openTerm(termId, fromSidebarIdx = null, sourceSectionKey = null, termCap = state.currentCap) {
     if (!getDefinitionById(termId, termCap)) return;
+    state.defsPanelOpen = true;
     if (fromSidebarIdx === null) {
       syncSidebarSectionScope(sourceSectionKey);
     }
@@ -1283,6 +1476,7 @@
   }
 
   async function openRef(refKey, label = "", sourceSectionKey = null) {
+    state.defsPanelOpen = true;
     if (sourceSectionKey) {
       syncSidebarSectionScope(sourceSectionKey);
     }
@@ -1404,6 +1598,29 @@
       return renderIndex();
     }
 
+    if (e.target.closest("#toggle-search-panel")) {
+      state.searchPanelOpen = !state.searchPanelOpen;
+      return renderSearchPanel();
+    }
+
+    if (e.target.closest("#toggle-defs-panel")) {
+      state.defsPanelOpen = !state.defsPanelOpen;
+      return renderSidebar();
+    }
+
+    if (e.target.closest("#ord-search-prev")) {
+      return navigateSearchResult(state.ordSearchActiveIdx - 1);
+    }
+
+    if (e.target.closest("#ord-search-next")) {
+      return navigateSearchResult(state.ordSearchActiveIdx + 1);
+    }
+
+    const searchItemEl = e.target.closest("[data-search-idx]");
+    if (searchItemEl) {
+      return navigateSearchResult(Number(searchItemEl.dataset.searchIdx));
+    }
+
     const langBtn = e.target.closest(".lang-btn");
     if (langBtn) {
       state.lang = langBtn.dataset.lang;
@@ -1504,13 +1721,26 @@
       state.query = e.target.value;
       state.pageSize = 60;
       renderIndex();
-    } else if (e.target.id === "sec-jump-input") {
-      state.secSearch = e.target.value;
-      renderReader();
-      const inp = document.getElementById("sec-jump-input");
-      if (inp) {
-        inp.focus();
-        inp.setSelectionRange(inp.value.length, inp.value.length);
+    } else if (e.target.id === "ord-search-input" && e.target.value === "") {
+      runOrdinanceSearch("");
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.target && e.target.id === "ord-search-input") {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const val = e.target.value.trim();
+        if (!val) {
+          runOrdinanceSearch("");
+        } else if (val === state.ordSearchQuery && state.ordSearchResults.length > 0) {
+          navigateSearchResult(e.shiftKey ? state.ordSearchActiveIdx - 1 : state.ordSearchActiveIdx + 1);
+        } else {
+          runOrdinanceSearch(val);
+        }
+      } else if (e.key === "Escape") {
+        e.target.value = "";
+        runOrdinanceSearch("");
       }
     }
   });
