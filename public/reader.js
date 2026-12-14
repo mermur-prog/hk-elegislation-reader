@@ -1179,15 +1179,6 @@
       return;
     }
 
-    const crumbs = state.sidebarStack.map(item => {
-      if (item.type === "term") {
-        const d = getDefinitionById(item.id, item.cap || state.currentCap);
-        const lbl = d ? (state.lang === "en" ? (d.en || d.tc) : (d.tc || d.en)) : item.id;
-        return `<span class="crumb">${esc(lbl)}</span>`;
-      }
-      return `<span class="crumb">${esc(item.label || item.key)}</span>`;
-    }).join(`<span>›</span>`);
-
     const wrapScroll = (innerHtml, item) => {
       const styleAttr = item.height ? ` style="height:${item.height}px"` : "";
       const cls = item.height ? "def-card-scroll resized" : "def-card-scroll";
@@ -1398,7 +1389,7 @@
       }
     }).join("");
 
-    body.innerHTML = `<div class="breadcrumb-trail">${crumbs}</div>${cards}`;
+    body.innerHTML = cards;
   }
 
   function showIndex() {
