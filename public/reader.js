@@ -1228,9 +1228,9 @@
       const secEl = document.getElementById(`sec-${secId}`);
       const exactLine = secEl && secEl.querySelector(".clause-line.clause-focus");
       if (exactLine) {
-        exactLine.scrollIntoView({ behavior: "smooth", block: "center" });
+        exactLine.scrollIntoView({ behavior: "instant", block: "center" });
       } else if (secEl) {
-        secEl.scrollIntoView({ behavior: "smooth", block: "start" });
+        secEl.scrollIntoView({ behavior: "instant", block: "start" });
       }
     } else {
       window.scrollTo({ top: 0 });
@@ -1344,7 +1344,7 @@
       state.sidebarSectionKey = null;
       renderReader();
       renderSidebar();
-      return window.scrollTo({ top: 0, behavior: "smooth" });
+      return window.scrollTo({ top: 0, behavior: "instant" });
     }
 
     const tocUnitEl = e.target.closest("[data-toc-unit]");
@@ -1364,7 +1364,8 @@
         syncTocDomExpanded();
       }
       const target = document.getElementById(`unit-${uid}`);
-      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (target) target.scrollIntoView({ behavior: "instant", block: "start" });
+      requestAnimationFrame(() => updateScrollSpy(false));
       return;
     }
 
@@ -1381,7 +1382,8 @@
         renderSidebar();
       }
       const target = document.getElementById(`sec-${sid}`);
-      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (target) target.scrollIntoView({ behavior: "instant", block: "start" });
+      requestAnimationFrame(() => updateScrollSpy(false));
       return;
     }
 
