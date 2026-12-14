@@ -1670,6 +1670,7 @@
     if (langBtn) {
       state.lang = langBtn.dataset.lang;
       document.querySelectorAll(".lang-btn").forEach(b => b.classList.toggle("active", b === langBtn));
+      syncFeedbackModalLang();
       if (state.view === "index") {
         return renderIndex();
       }
@@ -1865,6 +1866,180 @@
     window.addEventListener("pointerup", onUp);
   });
 
+  // ==================== FEEDBACK & ERROR REPORT MODAL ====================
+  let feedbackCategory = "error";
+
+  function getCurrentFeedbackContext() {
+    if (state.view !== "reader" || !state.currentCap) return "";
+    const entry = chapterCache.get(state.currentCap);
+    const secId = state.activeTocSecId;
+    if (entry && secId && entry.data.sections[secId]) {
+      const s = entry.data.sections[secId];
+      const n = (s.num || "").replace(/\.$/, "");
+      return `Cap. ${state.currentCap} · ${n === "全文" ? "Full text" : `s. ${n}`}`;
+    }
+    return `Cap. ${state.currentCap}`;
+  }
+
+  function syncFeedbackModalLang() {
+    const isEn = state.lang === "en";
+    const openBtn = document.getElementById("open-feedback-btn");
+    if (openBtn) openBtn.textContent = isEn ? "Feedback" : "意見／報錯";
+    const title = document.getElementById("feedback-modal-title");
+    if (title) title.textContent = isEn ? "Feedback & Error Report" : "意見反饋與條文報錯";
+    const catMap = isEn
+      ? { error: "Error Report", suggestion: "Suggestion", general: "Contact" }
+      : { error: "條文報錯", suggestion: "功能建議", general: "一般聯絡" };
+    document.querySelectorAll("[data-fb-cat]").forEach(b => {
+      b.textContent = catMap[b.dataset.fbCat] || b.dataset.fbCat;
+      b.classList.toggle("active", b.dataset.fbCat === feedbackCategory);
+    });
+    const lblName = document.getElementById("fb-label-name");
+    const lblContact = document.getElementById("fb-label-contact");
+    const lblMsg = document.getElementById("fb-label-msg");
+    const hint = document.getElementById("fb-privacy-hint");
+    const cancelBtn = document.getElementById("cancel-feedback-btn");
+    const submitBtn = document.getElementById("submit-feedback-btn");
+    const msgEl = document.getElementById("fb-message");
+    if (lblName) lblName.textContent = isEn ? "Name (optional)" : "姓名／稱呼（選填）";
+    if (lblContact) lblContact.textContent = isEn ? "Email / Contact (optional)" : "電郵或聯絡方式（選填）";
+    if (lblMsg) lblMsg.textContent = isEn ? "Message *" : "留言內容 *";
+    if (hint) hint.textContent = isEn ? "Sent directly to the site maintainer" : "提交後將直接發送至網站管理員";
+    if (cancelBtn) cancelBtn.textContent = isEn ? "Cancel" : "取消";
+    if (submitBtn && !submitBtn.disabled) submitBtn.textContent = isEn ? "Send" : "發送";
+    if (msgEl) {
+      msgEl.placeholder = isEn
+        ? "Describe any legislative text or cross-reference issue, or share your comments..."
+        : "請描述你發現的條文／交叉引用問題，或留下你的意見...";
+    }
+  }
+
+  function openFeedbackModal() {
+    const modal = document.getElementById("feedback-modal");
+    if (!modal) return;
+    syncFeedbackModalLang();
+    const ctxPill = document.getElementById("feedback-context-pill");
+    const ctx = getCurrentFeedbackContext();
+    if (ctxPill) {
+      if (ctx) {
+        ctxPill.textContent = state.lang === "en" ? `Current location: ${ctx}` : `當前閱讀位置：${ctx}`;
+        ctxPill.classList.remove("hidden");
+      } else {
+        ctxPill.classList.add("hidden");
+      }
+    }
+    const statusEl = document.getElementById("fb-status");
+    if (statusEl) {
+      statusEl.classList.add("hidden");
+      statusEl.classList.remove("ok", "err");
+      statusEl.textContent = "";
+    }
+    modal.classList.remove("hidden");
+    const msgEl = document.getElementById("fb-message");
+    if (msgEl) msgEl.focus();
+  }
+
+  function closeFeedbackModal() {
+    const modal = document.getElementById("feedback-modal");
+    if (modal) modal.classList.add("hidden");
+  }
+
+  const fbForm = document.getElementById("feedback-form");
+  if (fbForm) {
+    fbForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const isEn = state.lang === "en";
+      const name = (document.getElementById("fb-name")?.value || "").trim();
+      const contact = (document.getElementById("fb-contact")?.value || "").trim();
+      const message = (document.getElementById("fb-message")?.value || "").trim();
+      const website = (document.getElementById("fb-website")?.value || "").trim();
+      const statusEl = document.getElementById("fb-status");
+      const submitBtn = document.getElementById("submit-feedback-btn");
+
+      if (!message || message.length < 2) {
+        if (statusEl) {
+          statusEl.textContent = isEn ? "Please enter your message before sending." : "請先輸入留言內容再發送。";
+          statusEl.className = "fb-status err";
+        }
+        return;
+      }
+
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = isEn ? "Sending..." : "發送中...";
+      }
+      if (statusEl) statusEl.className = "fb-status hidden";
+
+      try {
+        const res = await fetch("/api/feedback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            contact,
+            category: feedbackCategory,
+            message,
+            context: getCurrentFeedbackContext(),
+            website,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok) {
+          if (statusEl) {
+            statusEl.textContent = isEn
+              ? "Thank you! Your message has been sent."
+              : "多謝你！留言已經成功發送。";
+            statusEl.className = "fb-status ok";
+          }
+          fbForm.reset();
+          setTimeout(() => closeFeedbackModal(), 1600);
+        } else {
+          if (statusEl) {
+            statusEl.textContent = data.error || (isEn
+              ? "Unable to send right now. Please try again later."
+              : "暫時未能發送（如正在本機預覽，需於 Cloudflare Pages 線上版使用）。");
+            statusEl.className = "fb-status err";
+          }
+        }
+      } catch {
+        if (statusEl) {
+          statusEl.textContent = isEn
+            ? "Network error while sending. Please try again later."
+            : "發送失敗，請稍後再試。";
+          statusEl.className = "fb-status err";
+        }
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = isEn ? "Send" : "發送";
+        }
+      }
+    });
+  }
+
+  document.addEventListener("click", (e) => {
+    if (e.target.closest("#open-feedback-btn")) return openFeedbackModal();
+    if (e.target.closest("#close-feedback-btn") || e.target.closest("#cancel-feedback-btn")) return closeFeedbackModal();
+    if (e.target && e.target.id === "feedback-modal") return closeFeedbackModal();
+    const catBtn = e.target.closest("[data-fb-cat]");
+    if (catBtn) {
+      feedbackCategory = catBtn.dataset.fbCat;
+      document.querySelectorAll("[data-fb-cat]").forEach(b => b.classList.toggle("active", b === catBtn));
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    const modal = document.getElementById("feedback-modal");
+    if (!modal || modal.classList.contains("hidden")) return;
+    if (e.key === "Escape") {
+      closeFeedbackModal();
+    } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && fbForm) {
+      e.preventDefault();
+      fbForm.requestSubmit();
+    }
+  });
+
   // Start cleanly on the full Hong Kong Legislation Index
+  syncFeedbackModalLang();
   showIndex();
 })();

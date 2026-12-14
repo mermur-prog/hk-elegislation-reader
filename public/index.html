@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="description" content="香港現行法例互動閱讀器，提供全港 3,174 章中英文雙語條文、分層法定釋義側邊欄及交叉引用預覽。">
   <title>香港法例互動閱讀器 · Hong Kong e-Legislation Reader</title>
-  <link rel="stylesheet" href="reader.css?v=7">
+  <link rel="stylesheet" href="reader.css?v=8">
   <script defer src="catalogue-data.js"></script>
   <script defer src="titles.js"></script>
   <script defer src="chapters/manifest.js"></script>
-  <script defer src="reader.js?v=13"></script>
+  <script defer src="reader.js?v=14"></script>
 </head>
 <body>
   <header class="topbar">
@@ -23,6 +23,7 @@
     <div class="topbar-right">
       <button id="toggle-toc-btn" class="nav-pill hidden" title="顯示或隱藏左側條例目錄">☰ 目錄</button>
       <button id="back-to-index" class="nav-pill hidden">← 返回法例索引</button>
+      <button id="open-feedback-btn" class="nav-pill" title="意見反饋及條文報錯">意見／報錯</button>
       <div id="lang-switch" class="lang-switch" aria-label="語言顯示">
         <button class="lang-btn active" data-lang="both">雙語</button>
         <button class="lang-btn" data-lang="tc">中文</button>
@@ -131,5 +132,52 @@
       </p>
     </div>
   </footer>
+  <!-- Feedback & Error Report Modal (recipient email stays 100% hidden server-side) -->
+  <div id="feedback-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="feedback-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="feedback-modal-title">意見反饋與條文報錯</h2>
+        <button id="close-feedback-btn" class="modal-close-btn" aria-label="關閉">✕</button>
+      </div>
+      <form id="feedback-form" class="modal-body" novalidate>
+        <div id="feedback-context-pill" class="feedback-context hidden"></div>
+
+        <div class="feedback-cats" role="radiogroup" aria-label="留言類別">
+          <button type="button" class="cat-pill active" data-fb-cat="error">條文報錯</button>
+          <button type="button" class="cat-pill" data-fb-cat="suggestion">功能建議</button>
+          <button type="button" class="cat-pill" data-fb-cat="general">一般聯絡</button>
+        </div>
+
+        <div class="form-row-2">
+          <label class="form-field">
+            <span id="fb-label-name">姓名／稱呼（選填）</span>
+            <input id="fb-name" type="text" maxlength="120" placeholder="例如：陳先生 / Alex">
+          </label>
+          <label class="form-field">
+            <span id="fb-label-contact">電郵或聯絡方式（選填）</span>
+            <input id="fb-contact" type="text" maxlength="160" placeholder="name@example.com">
+          </label>
+        </div>
+
+        <!-- Honeypot field for spam protection -->
+        <input id="fb-website" type="text" tabindex="-1" autocomplete="off" style="position:absolute;left:-9999px;opacity:0;" aria-hidden="true">
+
+        <label class="form-field">
+          <span id="fb-label-msg">留言內容 *</span>
+          <textarea id="fb-message" rows="4" maxlength="4000" required placeholder="請描述你發現的條文／交叉引用問題，或留下你的意見..."></textarea>
+        </label>
+
+        <div id="fb-status" class="fb-status hidden" role="status" aria-live="polite"></div>
+
+        <div class="modal-actions">
+          <span id="fb-privacy-hint" class="fb-hint">提交後將直接發送至網站管理員</span>
+          <div style="display:flex;gap:8px;">
+            <button type="button" id="cancel-feedback-btn" class="btn-secondary">取消</button>
+            <button type="submit" id="submit-feedback-btn" class="btn-primary">發送</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
 </body>
 </html>
