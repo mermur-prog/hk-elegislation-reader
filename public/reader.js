@@ -469,6 +469,9 @@
       if (!parsed) return "";
       const focusCls = idx === matchedIdx ? " clause-focus" : "";
       const fullCls = `clause-line ${parsed.cls}${focusCls}`.trim();
+      if (parsed.cls === "status-note") {
+        return `<div class="${fullCls}"><span class="clause-text">${esc(parsed.body)}</span></div>`;
+      }
       if (parsed.marker) {
         return `<div class="${fullCls}"><span class="clause-marker">${esc(parsed.marker)}</span><span class="clause-text">${formatter(parsed.body)}</span></div>`;
       }
@@ -619,6 +622,9 @@
           const isSecFocus = state.focusTarget && state.focusTarget.secId === sec.id && !state.focusTarget.tc && !state.focusTarget.en;
           const numClean = sec.num.replace(/\.$/, "");
           const secNumLabel = numClean === "全文" ? "全文" : (state.lang === "en" ? `s. ${numClean}` : `第 ${numClean} 條`);
+          const isInactiveSec = sec.status === "repealed" || sec.status === "omitted";
+          const fmtTc = isInactiveSec ? esc : (l => formatChapterText(l, "tc", cap, null, sec.id));
+          const fmtEn = isInactiveSec ? esc : (l => formatChapterText(l, "en", cap, null, sec.id));
           return `${unitBanners}
             <article class="section-block ${isSecFocus ? "section-focus" : ""}" id="sec-${esc(sec.id)}" data-sec-id="${esc(sec.id)}" data-part-id="${esc(sec.part || "")}" data-div-id="${esc(divId)}" data-subdiv-id="${esc(subdivId)}">
               <div class="section-head">
@@ -630,8 +636,8 @@
                     : `${esc(sec.heading_tc)}${sec.heading_en ? ` <span style="font-weight:500;color:var(--muted);">· ${esc(sec.heading_en)}</span>` : ""}`}</span>
               </div>
               <div class="${gridClass}">
-                ${state.lang !== "en" ? `<div class="sec-col tc">${renderClauseLines(sec.tc, "tc", cap, sec.id, l => formatChapterText(l, "tc", cap, null, sec.id))}</div>` : ""}
-                ${state.lang !== "tc" ? `<div class="sec-col en">${renderClauseLines(sec.en, "en", cap, sec.id, l => formatChapterText(l, "en", cap, null, sec.id))}</div>` : ""}
+                ${state.lang !== "en" ? `<div class="sec-col tc">${renderClauseLines(sec.tc, "tc", cap, sec.id, fmtTc)}</div>` : ""}
+                ${state.lang !== "tc" ? `<div class="sec-col en">${renderClauseLines(sec.en, "en", cap, sec.id, fmtEn)}</div>` : ""}
               </div>
             </article>
           `;
@@ -1051,8 +1057,10 @@
       for (const sid of (part.sections || [])) {
         const sec = ch.sections[sid];
         if (!sec) continue;
-        const plainTc = stripRefTags(sec.tc || "");
-        const plainEn = stripRefTags(sec.en || "");
+        if (sec.status === "repealed" || sec.status === "omitted") continue;
+        const stripStatusLines = (txt) => String(txt || "").split("\n").filter(l => !/^\s*(?:\([0-9A-Za-z]+\)\s*)?\((?:Repealed|Omitted|Expired|Spent|由.+廢除|已廢除|已略去|已失時效)/i.test(l)).join("\n");
+        const plainTc = stripRefTags(stripStatusLines(sec.tc || ""));
+        const plainEn = stripRefTags(stripStatusLines(sec.en || ""));
         const headTc = sec.heading_tc || "";
         const headEn = sec.heading_en || "";
         const numClean = (sec.num || "").replace(/\.$/, "");
