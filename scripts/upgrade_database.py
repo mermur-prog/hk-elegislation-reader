@@ -1,0 +1,599 @@
+#!/usr/bin/env python3
+"""Comprehensive database upgrade across all 3,174 public/chapters/*.json files:
+1. Overhaul scoped defined terms (section / subdivision / division / part / schedule / ordinance):
+   - Remove noisy pseudo-terms (e.g. "In this Ordinance", "In subsection")
+   - Fix scope misclassifications (stop defaulting Part/Division/Subdivision "Interpretation" sections to ordinance-wide; fix sch1/schN schedule detection)
+   - Extract inline non-bullet section/subdivision/division/part definitions in both EN and TC
+   - Support fullwidth parentheses and broader TC/EN definition patterns
+2. Scan all 3,174 chapters to enrich missing cross-references:
+   - Roman & Arabic Part / Division / Subdivision / Schedule references (including context-relative "Division 4" / "第4分部" / "Subdivision 2" / "第2次分部")
+   - Plain-text same-ordinance section references (single & compound: "section 98", "s. 56", "sections 12 and 13", "第98條", "第12及13條", "第12、13及14條", "第12至15條")
+   - Cross-ordinance Cap. references ("Cap. 571", "第571章") verified against the 3,174-chapter index
+"""
+from __future__ import annotations
+import concurrent.futures
+import json
+import os
+import re
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CH_DIR = ROOT / "public" / "chapters"
+
+# ==================== 1. SCOPED DEFINITIONS ====================
+
+BAD_EN_TERM_PREFIX_RE = re.compile(
+    r"^(?:in\s+(?:this|the|a|an|any|subsections?|sections?|parts?|divisions?|subdivisions?|schedules?|paragraphs?|relation|respect|order|accordance)|"
+    r"for\s+the\s+purposes?|subject\s+to|unless\s+|where\s+|if\s+|when\s+|without\s+|"
+    r"notwithstanding|despite|except|pursuant|under\s+(?:this|sections?|subsections?|parts?)|"
+    r"the\s+expression|the\s+reference|a\s+reference|any\s+reference|nothing\s+in|references\s+to)\b",
+    re.I,
+)
+BAD_TC_TERM_RE = re.compile(r"^(?:在本|就本|除文意|凡|如|除非|在不|根據|第\(|第\d)")
+
+EN_BULLET_DEF_RE = re.compile(
+    r"^\s*•\s*[“\"]?([A-Za-z][A-Za-z0-9\s,'’\-/]+?)[”\"]?\s*(?:\(([^)]{1,40})\))?\s*(?:,|means|includes|has the|shall|in relation|—see|—|refers to|\()",
+    re.I,
+)
+TC_BULLET_DEF_RE = re.compile(
+    r"^\s*•\s*[“「]?([^\s(（“「”」，,]{1,24}?)[”」]?\s*(?:[(（]([A-Za-z][A-Za-z0-9\s,'’\-/]+?)[)）])?\s*(?:指|包括|具有|的涵義|——|—|見|，|；)"
+)
+
+# Inline (non-bullet) scoped definitions inside numbered subsections, e.g.:
+# (3) In this section, “relevant period” (有關期間) means ...
+# (2) For the purposes of this Subdivision, "specified person" means ...
+EN_INLINE_DEF_RE = re.compile(
+    r"\b(?:in|for\s+the\s+purposes?\s+of)\s+this\s+(section|subsection|subdivision|division|part|schedule|ordinance)\b"
+    r"[^“\"”\n]{0,65}[“\"]([A-Za-z][A-Za-z0-9\s,'’\-/]{1,65}?)[”\"]\s*(?:\(([^)]{1,30})\))?\s*(?:,|means|includes|has\s+the\s+same\s+meaning|refers\s+to)",
+    re.I,
+)
+TC_INLINE_DEF_RE = re.compile(
+    r"(?:在|就)本(條|款|次分部|分部|部|附表|條例)(?:中|而言)[^「“\n]{0,30}"
+    r"(?:[“「]([^\s(（“「”」，,]{1,22})[”」]\s*(?:[(（]([A-Za-z][A-Za-z0-9\s,'’\-/]{1,65})[)）])?|"
+    r"([^\s(（“「”」，,]{2,18})\s*[(（]([A-Za-z][A-Za-z0-9\s,'’\-/]{1,65})[)）])\s*(?:指|包括|具有)"
+)
+
+SCOPE_PATTERNS_EN = [
+    ("section", re.compile(r"\b(?:in|for\s+the\s+purposes?\s+of)\s+(?:this\s+(?:section|subsection|rule|regulation|article|paragraph|clause)|subsections?\s*\(\d+[A-Za-z]*\)|paragraphs?\s*\([a-z]+\))", re.I)),
+    ("subdivision", re.compile(r"\b(?:in|for\s+the\s+purposes?\s+of)\s+this\s+subdivision\b", re.I)),
+    ("division", re.compile(r"\b(?:in|for\s+the\s+purposes?\s+of)\s+this\s+division\b", re.I)),
+    ("part", re.compile(r"\b(?:in|for\s+the\s+purposes?\s+of)\s+this\s+part\b", re.I)),
+    ("schedule", re.compile(r"\b(?:in|for\s+the\s+purposes?\s+of)\s+this\s+schedule\b", re.I)),
+    ("ordinance", re.compile(r"\b(?:in|for\s+the\s+purposes?\s+of)\s+this\s+(?:ordinance|regulation|order|by-law|bylaw|notice)\b|\bin\s+these\s+(?:rules|regulations|by-laws)\b", re.I)),
+]
+
+SCOPE_PATTERNS_TC = [
+    ("section", re.compile(r"(?:在|就)本(?:條|款|段|節)(?:中|而言)|(?:在|就)第\s*\(\d+[A-Za-z]*\)\s*款(?:中|而言)")),
+    ("subdivision", re.compile(r"(?:在|就)本次分部(?:中|而言)")),
+    ("division", re.compile(r"(?:在|就)本分部(?:中|而言)")),
+    ("part", re.compile(r"(?:在|就)本部(?:中|而言)")),
+    ("schedule", re.compile(r"(?:在|就)本附表(?:中|而言)")),
+    ("ordinance", re.compile(r"(?:在|就)本(?:條例|規例|規則|命令|附例|公告)(?:中|而言)")),
+]
+
+
+def is_valid_en_term(term: str) -> bool:
+    t = term.strip()
+    if not t or len(t) < 2 or len(t) > 75:
+        return False
+    if BAD_EN_TERM_PREFIX_RE.match(t):
+        return False
+    if len(t) <= 2 and not t.isupper():
+        return False
+    return True
+
+
+def is_valid_tc_term(term: str) -> bool:
+    t = term.strip()
+    if not t or len(t) < 2 or len(t) > 28:
+        return False
+    if BAD_TC_TERM_RE.match(t):
+        return False
+    return True
+
+
+def build_section_unit_maps(units: dict) -> tuple[dict[str, str], dict[str, str]]:
+    sec_to_div = {}
+    sec_to_subdiv = {}
+    for uid, u in (units or {}).items():
+        kind = u.get("kind")
+        for sid in u.get("sections") or []:
+            if kind == "division":
+                sec_to_div[sid] = uid
+            elif kind == "subdivision":
+                sec_to_subdiv[sid] = uid
+    return sec_to_div, sec_to_subdiv
+
+
+def resolve_scope_pair(scope_kind: str, sec_id: str, part_id: str, div_id: str, subdiv_id: str) -> tuple[str, str]:
+    if scope_kind in ("section", "subsection"):
+        return ("section", sec_id)
+    if scope_kind == "subdivision":
+        return ("subdivision", subdiv_id) if subdiv_id else (("division", div_id) if div_id else ("part", part_id))
+    if scope_kind == "division":
+        return ("division", div_id) if div_id else ("part", part_id)
+    if scope_kind == "part":
+        return ("part", part_id) if part_id else ("ordinance", "")
+    if scope_kind == "schedule":
+        return ("schedule", part_id) if part_id else ("ordinance", "")
+    return ("ordinance", "")
+
+
+def detect_default_scope(heading_en: str, heading_tc: str, sec_id: str, part_id: str, div_id: str, subdiv_id: str) -> tuple[str, str]:
+    he = (heading_en or "").lower()
+    ht = heading_tc or ""
+    if "subdivision" in he or "次分部" in ht:
+        return resolve_scope_pair("subdivision", sec_id, part_id, div_id, subdiv_id)
+    if "division" in he or "分部" in ht:
+        return resolve_scope_pair("division", sec_id, part_id, div_id, subdiv_id)
+    if "part " in he or "部的釋義" in ht or "部釋義" in ht:
+        return resolve_scope_pair("part", sec_id, part_id, div_id, subdiv_id)
+    if "schedule" in he or "附表的釋義" in ht or str(part_id).lower().startswith("sch"):
+        return resolve_scope_pair("schedule", sec_id, part_id, div_id, subdiv_id)
+    # Only treat generic "Interpretation" / "釋義" as ordinance-wide when in preliminary Part (P1 / empty) or s2 / s3!
+    if "interpretation" in he or "釋義" in ht:
+        if sec_id in ("s2", "s3") or part_id in ("", "P0", "P1"):
+            return ("ordinance", "")
+        if subdiv_id:
+            return ("subdivision", subdiv_id)
+        if div_id:
+            return ("division", div_id)
+        if part_id:
+            return ("part", part_id)
+        return ("ordinance", "")
+    return ("section", sec_id)
+
+
+def detect_scope_from_line(line: str, sec_id: str, part_id: str, div_id: str, subdiv_id: str, lang: str) -> tuple[str, str] | None:
+    pats = SCOPE_PATTERNS_TC if lang == "tc" else SCOPE_PATTERNS_EN
+    for sk, rx in pats:
+        if rx.search(line):
+            return resolve_scope_pair(sk, sec_id, part_id, div_id, subdiv_id)
+    return None
+
+
+def extract_scoped_defs(ch: dict, sec_to_div: dict[str, str], sec_to_subdiv: dict[str, str]) -> dict[str, dict]:
+    cap = ch["cap"]
+    sections = ch.get("sections") or {}
+
+    # Keep inherited/cross-cap definitions (where d["cap"] != cap), filtering out any bad pseudo-terms
+    out_defs: dict[str, dict] = {}
+    for did, d in (ch.get("definitions") or {}).items():
+        if d.get("cap") != cap:
+            en_t = d.get("en", "")
+            tc_t = d.get("tc", "")
+            if (en_t and not is_valid_en_term(en_t)) and not is_valid_tc_term(tc_t):
+                continue
+            nd = dict(d)
+            nd.setdefault("scope", "ordinance")
+            nd.setdefault("scope_id", "")
+            out_defs[did] = nd
+
+    for sid, sec in sections.items():
+        part_id = sec.get("part") or ""
+        div_id = sec_to_div.get(sid, "")
+        subdiv_id = sec_to_subdiv.get(sid, "")
+        sec_num = (sec.get("num") or sid).rstrip(".")
+        head_en = sec.get("heading_en") or ""
+        head_tc = sec.get("heading_tc") or ""
+
+        default_scope, default_scope_id = detect_default_scope(head_en, head_tc, sid, part_id, div_id, subdiv_id)
+
+        # ---- Parse EN definitions (both bullets and inline) ----
+        en_items: list[tuple[str, str, str, str, str]] = []  # (en_term, tc_alt, body, scope, scope_id)
+        cur_sc, cur_sc_id = default_scope, default_scope_id
+        for line in (sec.get("en") or "").splitlines():
+            sline = line.strip()
+            if not sline:
+                continue
+            if not sline.startswith("•"):
+                # Check for inline definition first
+                m_in = EN_INLINE_DEF_RE.search(sline)
+                if m_in:
+                    sc_kind = m_in.group(1).lower()
+                    en_term = m_in.group(2).strip().rstrip(",;:")
+                    tc_alt = (m_in.group(3) or "").strip()
+                    if is_valid_en_term(en_term):
+                        isc, isc_id = resolve_scope_pair(sc_kind, sid, part_id, div_id, subdiv_id)
+                        en_items.append((en_term, tc_alt, sline, isc, isc_id))
+                # Update running lead-in scope for subsequent bullet definitions
+                upd = detect_scope_from_line(sline, sid, part_id, div_id, subdiv_id, "en")
+                if upd:
+                    cur_sc, cur_sc_id = upd
+                continue
+
+            body = sline[1:].strip()
+            m = EN_BULLET_DEF_RE.match(sline)
+            if m:
+                en_term = m.group(1).strip().rstrip(",;:")
+                tc_alt = (m.group(2) or "").strip()
+                if is_valid_en_term(en_term):
+                    en_items.append((en_term, tc_alt, body, cur_sc, cur_sc_id))
+
+        # ---- Parse TC definitions (both bullets and inline) ----
+        tc_by_en: dict[str, tuple[str, str, str, str]] = {}
+        tc_by_tc: dict[str, tuple[str, str, str, str]] = {}
+        cur_tc_sc, cur_tc_sc_id = default_scope, default_scope_id
+        tc_scope_map = {"條": "section", "款": "section", "次分部": "subdivision", "分部": "division", "部": "part", "附表": "schedule", "條例": "ordinance"}
+
+        for line in (sec.get("tc") or "").splitlines():
+            sline = line.strip()
+            if not sline:
+                continue
+            if not sline.startswith("•"):
+                m_in = TC_INLINE_DEF_RE.search(sline)
+                if m_in:
+                    sc_kind = tc_scope_map.get(m_in.group(1), "section")
+                    tc_term = (m_in.group(2) or m_in.group(4) or "").strip()
+                    en_alt = (m_in.group(3) or m_in.group(5) or "").strip().lower()
+                    if is_valid_tc_term(tc_term):
+                        isc, isc_id = resolve_scope_pair(sc_kind, sid, part_id, div_id, subdiv_id)
+                        if en_alt:
+                            tc_by_en[en_alt] = (tc_term, sline, isc, isc_id)
+                        tc_by_tc[tc_term] = (tc_term, sline, isc, isc_id)
+                upd = detect_scope_from_line(sline, sid, part_id, div_id, subdiv_id, "tc")
+                if upd:
+                    cur_tc_sc, cur_tc_sc_id = upd
+                continue
+
+            body = sline[1:].strip()
+            m = TC_BULLET_DEF_RE.match(sline)
+            if m:
+                tc_term = m.group(1).strip()
+                en_alt = (m.group(2) or "").strip().lower()
+                if is_valid_tc_term(tc_term):
+                    if en_alt:
+                        tc_by_en[en_alt] = (tc_term, body, cur_tc_sc, cur_tc_sc_id)
+                    tc_by_tc[tc_term] = (tc_term, body, cur_tc_sc, cur_tc_sc_id)
+
+        # Merge EN + TC definitions with unique scoped IDs
+        matched_tc_keys = set()
+        for en_term, tc_alt, en_body, sc, sc_id in en_items:
+            tc_match = tc_by_en.get(en_term.lower()) or (tc_by_tc.get(tc_alt) if tc_alt else None)
+            tc_term = tc_match[0] if tc_match else (tc_alt if is_valid_tc_term(tc_alt) else "")
+            tc_body = tc_match[1] if tc_match else ""
+            if tc_match:
+                matched_tc_keys.add(tc_match[0])
+
+            final_scope, final_scope_id = sc, sc_id
+            # If EN fell back to generic ordinance but TC explicitly resolved narrower scope, trust TC
+            if tc_match and final_scope == "ordinance" and tc_match[2] != "ordinance":
+                final_scope, final_scope_id = tc_match[2], tc_match[3]
+
+            # Special rule: Cap. 571 Schedule 1 s1A/s1B are ordinance-wide interpretation
+            if cap == "571" and str(part_id).lower() == "sch1" and sid in ("s1", "s1A", "s1B"):
+                final_scope, final_scope_id = "ordinance", ""
+
+            scope_tag = f"{final_scope}:{final_scope_id}" if final_scope_id else final_scope
+            did = f"cap{cap}:{scope_tag}:{en_term.lower()}"
+            out_defs[did] = {
+                "id": did,
+                "cap": cap,
+                "sec_id": sid,
+                "sec": f"s. {sec_num}",
+                "scope": final_scope,
+                "scope_id": final_scope_id,
+                "en": en_term,
+                "tc": tc_term,
+                "def_en": en_body,
+                "def_tc": tc_body,
+            }
+
+        # Also add any TC-only inline/bullet definitions that had no EN bullet match
+        for tc_term, (t_name, t_body, t_sc, t_sc_id) in tc_by_tc.items():
+            if tc_term in matched_tc_keys:
+                continue
+            scope_tag = f"{t_sc}:{t_sc_id}" if t_sc_id else t_sc
+            did = f"cap{cap}:{scope_tag}:tc:{tc_term}"
+            if did not in out_defs:
+                out_defs[did] = {
+                    "id": did,
+                    "cap": cap,
+                    "sec_id": sid,
+                    "sec": f"s. {sec_num}",
+                    "scope": t_sc,
+                    "scope_id": t_sc_id,
+                    "en": "",
+                    "tc": t_name,
+                    "def_en": "",
+                    "def_tc": t_body,
+                }
+
+    return out_defs
+
+
+# ==================== 2. FULL CROSS-REFERENCE ENRICHMENT ====================
+
+ROMAN_VALS = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
+
+def roman_to_int(s: str) -> int | None:
+    s = s.upper()
+    if not s or any(c not in ROMAN_VALS for c in s):
+        return None
+    total = 0
+    prev = 0
+    for c in reversed(s):
+        v = ROMAN_VALS[c]
+        if v < prev:
+            total -= v
+        else:
+            total += v
+            prev = v
+    return total if total > 0 else None
+
+
+def build_unit_lookups(units: dict) -> tuple[dict[str, str], dict[str, str]]:
+    """Map normalized Part/Schedule labels (Arabic AND Roman, e.g. 'XI'->'P11', 'IIIAA'->'P3AA', '11'->'P11') -> unit_id."""
+    part_lookup: dict[str, str] = {}
+    sch_lookup: dict[str, str] = {}
+    for uid, u in (units or {}).items():
+        kind = u.get("kind")
+        if kind == "part":
+            # Extract from uid (e.g. P3AA -> 3AA)
+            if uid.startswith("P"):
+                part_lookup[uid[1:].upper()] = uid
+            # Extract from num_en ("Part XI", "Part IIIAA", "Part 12")
+            m_en = re.search(r"\bPart\s+([0-9A-Za-z]+)\b", u.get("num_en") or "", re.I)
+            if m_en:
+                tok = m_en.group(1).upper()
+                part_lookup[tok] = uid
+            # Extract from num_tc ("第XI部", "第12部")
+            m_tc = re.search(r"第\s*([0-9A-Za-z]+)\s*部", u.get("num_tc") or "")
+            if m_tc:
+                part_lookup[m_tc.group(1).upper()] = uid
+        elif kind == "schedule":
+            m_id = re.match(r"^sch([0-9A-Za-z]+)$", uid, re.I)
+            if m_id:
+                sch_lookup[m_id.group(1).upper()] = uid
+            m_en = re.search(r"\bSchedule\s+([0-9A-Za-z]+)\b", u.get("num_en") or "", re.I)
+            if m_en:
+                sch_lookup[m_en.group(1).upper()] = uid
+            m_tc = re.search(r"附表\s*([0-9A-Za-z]+)", u.get("num_tc") or "")
+            if m_tc:
+                sch_lookup[m_tc.group(1).upper()] = uid
+    return part_lookup, sch_lookup
+
+
+REF_SPLIT_RE = re.compile(r"(\[\[ref:[^|\]]+\|[^\]]+\]\])")
+
+# Regexes for plain-text cross-references (applied ONLY to segments outside [[ref:...]])
+EN_SUBDIV_DIV_PART_RE = re.compile(r"\bSubdivision\s+([0-9]+[A-Z]*)\s+of\s+Division\s+([0-9]+[A-Z]*)\s+of\s+Part\s+([0-9A-Za-z]+)\b", re.I)
+EN_DIV_PART_RE = re.compile(r"\bDivision\s+([0-9]+[A-Z]*)\s+of\s+Part\s+([0-9A-Za-z]+)\b", re.I)
+EN_PART_RE = re.compile(r"\bPart\s+([0-9]+[A-Z]*|[IVX]+[A-Z]*)\b(?!\s+of\s+(?:the\s+|Schedule|Cap\.))")
+EN_SCH_RE = re.compile(r"\bSchedule\s+([0-9]+[A-Z]*)\b(?!\s+to\s+(?:the\s+|Cap\.))")
+EN_REL_SUBDIV_RE = re.compile(r"\bSubdivision\s+([0-9]+[A-Z]*)\b(?!\s+of\s+Division)")
+EN_REL_DIV_RE = re.compile(r"\bDivision\s+([0-9]+[A-Z]*)\b(?!\s+of\s+Part)")
+EN_CAP_RE = re.compile(r"\bCap\.\s*([0-9]+[A-Z]*)\b")
+EN_SEC_SINGLE_RE = re.compile(
+    r"\b((?:section|s\.|rule|r\.|regulation|reg\.|article)\s*([0-9]+[A-Z]*)(?:\([^)]+\))*)"
+    r"(?!\s+of\s+(?:the\s+|Cap\.|that\s+|Schedule))",
+    re.I,
+)
+EN_SEC_MULTI_RE = re.compile(
+    r"\b(sections?|ss?\.|rules?|regulations?)\s+([0-9]+[A-Z]*(?:\([^)]+\))*(?:\s*(?:,|and|or|to)\s*[0-9]+[A-Z]*(?:\([^)]+\))*)+)"
+    r"(?!\s+of\s+(?:the\s+|Cap\.|that\s+|Schedule))",
+    re.I,
+)
+
+TC_SUBDIV_DIV_PART_RE = re.compile(r"第\s*([0-9A-Za-z]+)\s*部\s*第\s*([0-9]+[A-Z]*)\s*分部\s*第\s*([0-9]+[A-Z]*)\s*次分部")
+TC_DIV_PART_RE = re.compile(r"第\s*([0-9A-Za-z]+)\s*部\s*第\s*([0-9]+[A-Z]*)\s*分部")
+TC_PART_RE = re.compile(r"(?<!》)(?<!章)第\s*([0-9]+[A-Z]*|[IVX]+[A-Z]*)\s*部")
+TC_SCH_RE = re.compile(r"(?<!》)(?<!章)附表\s*([0-9]+[A-Z]*)")
+TC_REL_SUBDIV_RE = re.compile(r"第\s*([0-9]+[A-Z]*)\s*次分部")
+TC_REL_DIV_RE = re.compile(r"第\s*([0-9]+[A-Z]*)\s*分部")
+TC_CAP_RE = re.compile(r"第\s*([0-9]+[A-Z]*)\s*章")
+TC_SEC_SINGLE_RE = re.compile(r"(?<!》)(?<!章)(?<!條例)(第\s*([0-9]+[A-Z]*)\s*(?:\([^)]+\))*\s*條)")
+TC_SEC_MULTI_RE = re.compile(r"(?<!》)(?<!章)(?<!條例)第\s*([0-9]+[A-Z]*(?:\([^)]+\))*(?:\s*(?:、|及|或|至)\s*[0-9]+[A-Z]*(?:\([^)]+\))*)+)\s*條")
+
+
+def apply_outside_refs(text: str, fn) -> str:
+    if not text:
+        return text
+    parts = REF_SPLIT_RE.split(text)
+    for i in range(0, len(parts), 2):
+        if parts[i]:
+            parts[i] = fn(parts[i])
+    return "".join(parts)
+
+
+def enrich_text_refs(
+    text: str,
+    lang: str,
+    cap: str,
+    part_id: str,
+    div_id: str,
+    valid_secs: set[str],
+    valid_units: set[str],
+    part_lookup: dict[str, str],
+    sch_lookup: dict[str, str],
+    all_caps: set[str],
+) -> tuple[str, int]:
+    if not text:
+        return text, 0
+    added = 0
+
+    def tag(ref_key: str, label: str) -> str:
+        nonlocal added
+        added += 1
+        return f"[[ref:{ref_key}|{label}]]"
+
+    if lang == "en":
+        # 1. Subdivision of Division of Part
+        text = apply_outside_refs(text, lambda s: EN_SUBDIV_DIV_PART_RE.sub(
+            lambda m: (
+                tag(f"{cap}:{part_lookup[m.group(3).upper()]}:D{m.group(2).upper()}:SD{m.group(1).upper()}", m.group(0))
+                if m.group(3).upper() in part_lookup and f"{part_lookup[m.group(3).upper()]}:D{m.group(2).upper()}:SD{m.group(1).upper()}" in valid_units
+                else m.group(0)
+            ), s
+        ))
+        # 2. Division of Part
+        text = apply_outside_refs(text, lambda s: EN_DIV_PART_RE.sub(
+            lambda m: (
+                tag(f"{cap}:{part_lookup[m.group(2).upper()]}:D{m.group(1).upper()}", m.group(0))
+                if m.group(2).upper() in part_lookup and f"{part_lookup[m.group(2).upper()]}:D{m.group(1).upper()}" in valid_units
+                else m.group(0)
+            ), s
+        ))
+        # 3. Part (Arabic or Roman)
+        text = apply_outside_refs(text, lambda s: EN_PART_RE.sub(
+            lambda m: tag(f"{cap}:{part_lookup[m.group(1).upper()]}", m.group(0)) if m.group(1).upper() in part_lookup else m.group(0), s
+        ))
+        # 4. Schedule
+        text = apply_outside_refs(text, lambda s: EN_SCH_RE.sub(
+            lambda m: tag(f"{cap}:{sch_lookup[m.group(1).upper()]}", m.group(0)) if m.group(1).upper() in sch_lookup else m.group(0), s
+        ))
+        # 5. Context-relative Subdivision / Division
+        if div_id:
+            text = apply_outside_refs(text, lambda s: EN_REL_SUBDIV_RE.sub(
+                lambda m: tag(f"{cap}:{div_id}:SD{m.group(1).upper()}", m.group(0)) if f"{div_id}:SD{m.group(1).upper()}" in valid_units else m.group(0), s
+            ))
+        if part_id:
+            text = apply_outside_refs(text, lambda s: EN_REL_DIV_RE.sub(
+                lambda m: tag(f"{cap}:{part_id}:D{m.group(1).upper()}", m.group(0)) if f"{part_id}:D{m.group(1).upper()}" in valid_units else m.group(0), s
+            ))
+        # 6. Cross-ordinance Cap. N
+        text = apply_outside_refs(text, lambda s: EN_CAP_RE.sub(
+            lambda m: tag(f"cap:{m.group(1).upper()}", m.group(0)) if m.group(1).upper() in all_caps and m.group(1).upper() != cap else m.group(0), s
+        ))
+        # 7. Compound sections: "sections 12, 13 and 14" / "sections 12 to 15"
+        def repl_en_multi(m):
+            prefix = m.group(1)
+            body = m.group(2)
+            def repl_num(nm):
+                num = nm.group(1)
+                sid = f"s{num}"
+                return tag(f"{cap}:{sid}", nm.group(0)) if sid in valid_secs else nm.group(0)
+            new_body = re.sub(r"\b([0-9]+[A-Z]*)(?:\([^)]+\))*", repl_num, body)
+            return f"{prefix} {new_body}"
+        text = apply_outside_refs(text, lambda s: EN_SEC_MULTI_RE.sub(repl_en_multi, s))
+        # 8. Single section: "section 98" / "s. 56(2)"
+        text = apply_outside_refs(text, lambda s: EN_SEC_SINGLE_RE.sub(
+            lambda m: tag(f"{cap}:s{m.group(2)}", m.group(1)) if f"s{m.group(2)}" in valid_secs else m.group(0), s
+        ))
+    else:
+        # TC
+        # 1. 第X部第Y分部第Z次分部
+        text = apply_outside_refs(text, lambda s: TC_SUBDIV_DIV_PART_RE.sub(
+            lambda m: (
+                tag(f"{cap}:{part_lookup[m.group(1).upper()]}:D{m.group(2).upper()}:SD{m.group(3).upper()}", m.group(0))
+                if m.group(1).upper() in part_lookup and f"{part_lookup[m.group(1).upper()]}:D{m.group(2).upper()}:SD{m.group(3).upper()}" in valid_units
+                else m.group(0)
+            ), s
+        ))
+        # 2. 第X部第Y分部
+        text = apply_outside_refs(text, lambda s: TC_DIV_PART_RE.sub(
+            lambda m: (
+                tag(f"{cap}:{part_lookup[m.group(1).upper()]}:D{m.group(2).upper()}", m.group(0))
+                if m.group(1).upper() in part_lookup and f"{part_lookup[m.group(1).upper()]}:D{m.group(2).upper()}" in valid_units
+                else m.group(0)
+            ), s
+        ))
+        # 3. 第X部
+        text = apply_outside_refs(text, lambda s: TC_PART_RE.sub(
+            lambda m: tag(f"{cap}:{part_lookup[m.group(1).upper()]}", m.group(0)) if m.group(1).upper() in part_lookup else m.group(0), s
+        ))
+        # 4. 附表X
+        text = apply_outside_refs(text, lambda s: TC_SCH_RE.sub(
+            lambda m: tag(f"{cap}:{sch_lookup[m.group(1).upper()]}", m.group(0)) if m.group(1).upper() in sch_lookup else m.group(0), s
+        ))
+        # 5. Context-relative 次分部 / 分部
+        if div_id:
+            text = apply_outside_refs(text, lambda s: TC_REL_SUBDIV_RE.sub(
+                lambda m: tag(f"{cap}:{div_id}:SD{m.group(1).upper()}", m.group(0)) if f"{div_id}:SD{m.group(1).upper()}" in valid_units else m.group(0), s
+            ))
+        if part_id:
+            text = apply_outside_refs(text, lambda s: TC_REL_DIV_RE.sub(
+                lambda m: tag(f"{cap}:{part_id}:D{m.group(1).upper()}", m.group(0)) if f"{part_id}:D{m.group(1).upper()}" in valid_units else m.group(0), s
+            ))
+        # 6. Cross-ordinance 第X章
+        text = apply_outside_refs(text, lambda s: TC_CAP_RE.sub(
+            lambda m: tag(f"cap:{m.group(1).upper()}", m.group(0)) if m.group(1).upper() in all_caps and m.group(1).upper() != cap else m.group(0), s
+        ))
+        # 7. Compound TC sections: "第12、13及14條" / "第12至15條"
+        def repl_tc_multi(m):
+            body = m.group(1)
+            def repl_num(nm):
+                num = nm.group(1)
+                sid = f"s{num}"
+                return tag(f"{cap}:{sid}", f"第{nm.group(0)}條") if sid in valid_secs else nm.group(0)
+            new_body = re.sub(r"([0-9]+[A-Z]*)(?:\([^)]+\))*", repl_num, body)
+            return new_body
+        text = apply_outside_refs(text, lambda s: TC_SEC_MULTI_RE.sub(repl_tc_multi, s))
+        # 8. Single TC section: "第98條" / "第8G(1)條"
+        text = apply_outside_refs(text, lambda s: TC_SEC_SINGLE_RE.sub(
+            lambda m: tag(f"{cap}:s{m.group(2)}", m.group(1)) if f"s{m.group(2)}" in valid_secs else m.group(0), s
+        ))
+
+    return text, added
+
+
+ALL_CAPS_GLOBAL: set[str] = set()
+
+
+def init_worker(all_caps: set[str]):
+    global ALL_CAPS_GLOBAL
+    ALL_CAPS_GLOBAL = all_caps
+
+
+def process_one(path_str: str) -> tuple[str, int, int, int]:
+    p = Path(path_str)
+    ch = json.loads(p.read_text(encoding="utf-8"))
+    cap = ch["cap"]
+    units = ch.get("units") or {}
+    sections = ch.get("sections") or {}
+    sec_to_div, sec_to_subdiv = build_section_unit_maps(units)
+
+    # Pass 1: Enrich missing cross-references in section bodies FIRST so extracted definitions also carry them
+    valid_secs = set(sections.keys())
+    valid_units = set(units.keys())
+    part_lookup, sch_lookup = build_unit_lookups(units)
+    added_refs = 0
+
+    for sid, sec in sections.items():
+        pid = sec.get("part") or ""
+        did = sec_to_div.get(sid, "")
+        if sec.get("en"):
+            new_en, n1 = enrich_text_refs(sec["en"], "en", cap, pid, did, valid_secs, valid_units, part_lookup, sch_lookup, ALL_CAPS_GLOBAL)
+            sec["en"] = new_en
+            added_refs += n1
+        if sec.get("tc"):
+            new_tc, n2 = enrich_text_refs(sec["tc"], "tc", cap, pid, did, valid_secs, valid_units, part_lookup, sch_lookup, ALL_CAPS_GLOBAL)
+            sec["tc"] = new_tc
+            added_refs += n2
+
+    # Pass 2: Scoped definitions (bullet + inline, cleaned of pseudo-terms)
+    new_defs = extract_scoped_defs(ch, sec_to_div, sec_to_subdiv)
+    scoped_count = sum(1 for d in new_defs.values() if d.get("cap") == cap and d.get("scope") not in ("ordinance", None))
+    ch["definitions"] = new_defs
+
+    p.write_text(json.dumps(ch, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    return (cap, len(new_defs), scoped_count, added_refs)
+
+
+def main():
+    t0 = time.time()
+    files = sorted(str(p) for p in CH_DIR.glob("*.json"))
+    all_caps = {Path(f).stem.upper() for f in files}
+    total_defs = 0
+    total_scoped = 0
+    total_added_refs = 0
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=min(8, os.cpu_count() or 4),
+        initializer=init_worker,
+        initargs=(all_caps,),
+    ) as ex:
+        for cap, ndefs, nscoped, nrefs in ex.map(process_one, files, chunksize=40):
+            total_defs += ndefs
+            total_scoped += nscoped
+            total_added_refs += nrefs
+    print(
+        f"Upgraded {len(files):,} chapters in {time.time()-t0:.1f}s: "
+        f"{total_defs:,} definitions ({total_scoped:,} Part/Div/Subdiv/Section-scoped), "
+        f"+{total_added_refs:,} newly flagged cross-references.",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

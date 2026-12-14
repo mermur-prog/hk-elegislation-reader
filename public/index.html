@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="description" content="獨立開發的香港法例互動閱讀器，提供全港 3,174 章中英文條文、灰色虛線法定釋義側邊欄及交叉引用預覽。">
   <title>香港法例互動閱讀器 · Hong Kong e-Legislation Reader</title>
-  <link rel="stylesheet" href="reader.css?v=1">
+  <link rel="stylesheet" href="reader.css?v=2">
   <script defer src="catalogue-data.js"></script>
   <script defer src="titles.js"></script>
   <script defer src="chapters/manifest.js"></script>
-  <script defer src="reader.js?v=3"></script>
+  <script defer src="reader.js?v=4"></script>
 </head>
 <body>
   <header class="topbar">
@@ -21,6 +21,7 @@
     </div>
 
     <div class="topbar-right">
+      <button id="toggle-toc-btn" class="nav-pill hidden" title="顯示或隱藏左側條例目錄">☰ 目錄</button>
       <button id="back-to-index" class="nav-pill hidden">← 返回法例索引</button>
       <div id="lang-switch" class="lang-switch" aria-label="語言顯示">
         <button class="lang-btn active" data-lang="both">雙語</button>
@@ -49,8 +50,16 @@
     <section id="index-list" class="index-list" aria-label="法例索引清單"></section>
   </main>
 
-  <!-- VIEW 2: Clean Full-Text Reader + Resizable Definition & Cross-Reference Sidebar -->
+  <!-- VIEW 2: Left Collapsible TOC + Full-Text Reader + Resizable Definition & Cross-Reference Sidebar -->
   <div id="view-reader" class="reader-layout hidden">
+    <aside class="left-toc" id="left-toc" aria-label="條例目錄">
+      <div class="toc-head">
+        <h2 id="toc-title">條例目錄</h2>
+        <button id="toc-collapse-all" class="clear-btn" title="摺疊全部">全部摺疊</button>
+      </div>
+      <div id="toc-body" class="toc-body"></div>
+    </aside>
+
     <main class="reader-main" id="reader-main"></main>
 
     <aside class="right-pane" id="right-pane" aria-label="釋義及交叉引用側邊欄">

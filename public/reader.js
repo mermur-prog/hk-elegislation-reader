@@ -47,13 +47,47 @@
       }
     }
 
+    // Build structured Part -> Division -> Subdivision -> Section tree for left TOC
+    const tocTree = (data.parts || []).map((part, partIdx) => {
+      const nodes = []; // mixed array of { type: 'division', unit, children } or { type: 'section', sid }
+      let curDivNode = null;
+      let curSubdivNode = null;
+      for (const sid of (part.sections || [])) {
+        const divId = secToDiv.get(sid) || "";
+        const subdivId = secToSubdiv.get(sid) || "";
+        if (divId) {
+          if (!curDivNode || curDivNode.id !== divId) {
+            curDivNode = { type: "division", id: divId, unit: data.units[divId], children: [] };
+            nodes.push(curDivNode);
+            curSubdivNode = null;
+          }
+          if (subdivId) {
+            if (!curSubdivNode || curSubdivNode.id !== subdivId) {
+              curSubdivNode = { type: "subdivision", id: subdivId, unit: data.units[subdivId], sections: [] };
+              curDivNode.children.push(curSubdivNode);
+            }
+            curSubdivNode.sections.push(sid);
+          } else {
+            curSubdivNode = null;
+            curDivNode.children.push({ type: "section", sid });
+          }
+        } else {
+          curDivNode = null;
+          curSubdivNode = null;
+          nodes.push({ type: "section", sid });
+        }
+      }
+      return { part, partIdx, nodes };
+    });
+
     // Group ALL definitions (across all scopes) by English term and Traditional Chinese term
     const enLookup = new Map(); // lower_en -> Array<def>
     const tcLookup = new Map(); // tc -> Array<def>
     const enTerms = [];
     const tcTerms = [];
     for (const def of Object.values(data.definitions || {})) {
-      if (def.en && def.en.length >= 4) {
+      const enOk = def.en && (def.en.length >= 4 || (def.en.length === 3 && def.en === def.en.toUpperCase() && /^[A-Z]{3}$/.test(def.en)));
+      if (enOk) {
         const key = def.en.toLowerCase();
         if (!enLookup.has(key)) {
           enLookup.set(key, []);
@@ -75,6 +109,7 @@
       data,
       secToDiv,
       secToSubdiv,
+      tocTree,
       enLookup,
       tcLookup,
       matcherEn: enTerms.length ? new RegExp(`\\b(${enTerms.map(escapeRegex).join("|")})\\b`, "gi") : null,
@@ -149,6 +184,9 @@
     focusTarget: null, // { secId, tc, en } — stays highlighted until next click on main pane
     sidebarSectionKey: null, // e.g. "622:s619" — auto-clears only when switching sections
     sidebarStack: [],
+    tocExpanded: new Set(), // expanded unit IDs in left Ordinance TOC (e.g. "P10", "P10:D1", "P10:D1:SD1")
+    tocHidden: false,
+    activeTocSecId: null,
   };
 
   function compareCap(a, b) {
@@ -527,15 +565,58 @@
       </div>
     `;
 
+    const renderUnitBanner = (u, clsPrefix) => {
+      if (!u) return "";
+      const urTc = formatSectionRange(u, ch.sections, "tc");
+      const urEn = formatSectionRange(u, ch.sections, "en");
+      const numStr = state.lang === "en"
+        ? `${esc(u.num_en)}${urEn ? ` (${esc(urEn)})` : ""}`
+        : state.lang === "tc"
+          ? `${esc(u.num_tc)}${urTc ? `（${esc(urTc)}）` : ""}`
+          : `${esc(u.num_tc)}${urTc ? `（${esc(urTc)}）` : ""} · ${esc(u.num_en)}${urEn ? ` (${esc(urEn)})` : ""}`;
+      const titleStr = state.lang === "en"
+        ? esc(u.heading_en)
+        : state.lang === "tc"
+          ? esc(u.heading_tc)
+          : `${esc(u.heading_tc)}${u.heading_en ? ` <span style="font-weight:400;font-size:0.88em;color:var(--muted);">${esc(u.heading_en)}</span>` : ""}`;
+      return `
+        <div class="statute-${clsPrefix}-banner" id="unit-${esc(u.id)}" data-unit-id="${esc(u.id)}">
+          <div class="statute-${clsPrefix}-num">${numStr}</div>
+          ${u.heading_tc || u.heading_en ? `<div class="statute-${clsPrefix}-title">${titleStr}</div>` : ""}
+        </div>
+      `;
+    };
+
+    let lastDivId = "";
+    let lastSubdivId = "";
     const sectionsHtml = visibleSecIds.length
       ? `<div class="statute-sheet">${partBanner}${visibleSecIds.map(sid => {
           const sec = ch.sections[sid];
           if (!sec) return "";
+          const divId = entry.secToDiv.get(sid) || "";
+          const subdivId = entry.secToSubdiv.get(sid) || "";
+          let unitBanners = "";
+          if (!sq) {
+            if (divId && divId !== lastDivId) {
+              unitBanners += renderUnitBanner(ch.units && ch.units[divId], "div");
+              lastDivId = divId;
+              lastSubdivId = "";
+            } else if (!divId) {
+              lastDivId = "";
+              lastSubdivId = "";
+            }
+            if (subdivId && subdivId !== lastSubdivId) {
+              unitBanners += renderUnitBanner(ch.units && ch.units[subdivId], "subdiv");
+              lastSubdivId = subdivId;
+            } else if (!subdivId) {
+              lastSubdivId = "";
+            }
+          }
           const isSecFocus = state.focusTarget && state.focusTarget.secId === sec.id && !state.focusTarget.tc && !state.focusTarget.en;
           const numClean = sec.num.replace(/\.$/, "");
           const secNumLabel = numClean === "全文" ? "全文" : (state.lang === "en" ? `s. ${numClean}` : `第 ${numClean} 條`);
-          return `
-            <article class="section-block ${isSecFocus ? "section-focus" : ""}" id="sec-${esc(sec.id)}">
+          return `${unitBanners}
+            <article class="section-block ${isSecFocus ? "section-focus" : ""}" id="sec-${esc(sec.id)}" data-sec-id="${esc(sec.id)}" data-part-id="${esc(sec.part || "")}" data-div-id="${esc(divId)}" data-subdiv-id="${esc(subdivId)}">
               <div class="section-head">
                 <span class="sec-num">${esc(secNumLabel)}</span>
                 <span class="sec-title">${state.lang === "en"
@@ -554,7 +635,197 @@
       : `<div class="notice-card"><p>喺第 ${esc(cap)} 章搵唔到「${esc(state.secSearch)}」。</p></div>`;
 
     main.innerHTML = headerHtml + sectionsHtml;
+    renderLeftToc(cap);
+    requestAnimationFrame(() => updateScrollSpy(false));
   }
+
+  // ==================== LEFT COLLAPSIBLE ORDINANCE TOC + SCROLL SPY ====================
+  function renderLeftToc(cap) {
+    const tocBody = document.getElementById("toc-body");
+    const tocTitle = document.getElementById("toc-title");
+    const collapseBtn = document.getElementById("toc-collapse-all");
+    const toggleBtn = document.getElementById("toggle-toc-btn");
+    if (!tocBody) return;
+
+    if (tocTitle) tocTitle.textContent = state.lang === "en" ? "Ordinance Index" : "條例目錄";
+    if (collapseBtn) collapseBtn.textContent = state.lang === "en" ? "Collapse all" : "全部摺疊";
+    if (toggleBtn) toggleBtn.textContent = state.lang === "en" ? "☰ Index" : "☰ 目錄";
+
+    const entry = chapterCache.get(cap);
+    if (!entry) {
+      tocBody.innerHTML = `<div style="padding:12px;color:var(--muted);font-size:12px;">${state.lang === "en" ? "Loading contents..." : "正在載入目錄..."}</div>`;
+      return;
+    }
+
+    const ch = entry.data;
+    const renderSecRow = (sid, partIdx) => {
+      const s = ch.sections[sid];
+      if (!s) return "";
+      const n = s.num.replace(/\.$/, "");
+      const numTxt = n === "全文" ? "全文" : (state.lang === "en" ? `s. ${n}` : `第${n}條`);
+      const headTxt = state.lang === "en" ? s.heading_en : (s.heading_tc || s.heading_en);
+      const isAct = state.activeTocSecId === sid;
+      return `
+        <div class="toc-row toc-sec-row${isAct ? " is-active" : ""}" data-toc-sec-row="${esc(sid)}">
+          <span class="toc-chev-spacer"></span>
+          <button class="toc-btn" data-toc-sec="${esc(sid)}" data-toc-part-idx="${partIdx}">
+            <span class="toc-sec-num">${esc(numTxt)}</span>${esc(headTxt)}
+          </button>
+        </div>
+      `;
+    };
+
+    const html = entry.tocTree.map(({ part, partIdx, nodes }) => {
+      const pId = part.id;
+      const pOpen = state.tocExpanded.has(pId);
+      const pNum = state.lang === "en" ? part.num_en : part.num_tc;
+      const pHead = state.lang === "en" ? part.heading_en : (part.heading_tc || part.heading_en);
+      const pRange = formatSectionRange(part, ch.sections, state.lang === "en" ? "en" : "tc");
+
+      const childrenHtml = nodes.map(node => {
+        if (node.type === "section") {
+          return renderSecRow(node.sid, partIdx);
+        }
+        // Division node
+        const dId = node.id;
+        const dUnit = node.unit;
+        const dOpen = state.tocExpanded.has(dId);
+        const dNum = state.lang === "en" ? dUnit.num_en : dUnit.num_tc;
+        const dHead = state.lang === "en" ? dUnit.heading_en : (dUnit.heading_tc || dUnit.heading_en);
+
+        const divChildrenHtml = node.children.map(child => {
+          if (child.type === "section") {
+            return renderSecRow(child.sid, partIdx);
+          }
+          // Subdivision node
+          const sdId = child.id;
+          const sdUnit = child.unit;
+          const sdOpen = state.tocExpanded.has(sdId);
+          const sdNum = state.lang === "en" ? sdUnit.num_en : sdUnit.num_tc;
+          const sdHead = state.lang === "en" ? sdUnit.heading_en : (sdUnit.heading_tc || sdUnit.heading_en);
+          return `
+            <div class="toc-group">
+              <div class="toc-row toc-subdiv-row" data-toc-unit-row="${esc(sdId)}">
+                <button class="toc-chev" data-toc-toggle="${esc(sdId)}" aria-expanded="${sdOpen}" title="展開或摺疊">${sdOpen ? "▾" : "▸"}</button>
+                <button class="toc-btn" data-toc-unit="${esc(sdId)}" data-toc-part-idx="${partIdx}">
+                  ${esc(sdNum)}${sdHead ? ` · ${esc(sdHead)}` : ""}
+                </button>
+              </div>
+              <div class="toc-children${sdOpen ? "" : " collapsed"}" data-toc-children="${esc(sdId)}">
+                ${child.sections.map(sid => renderSecRow(sid, partIdx)).join("")}
+              </div>
+            </div>
+          `;
+        }).join("");
+
+        return `
+          <div class="toc-group">
+            <div class="toc-row toc-div-row" data-toc-unit-row="${esc(dId)}">
+              <button class="toc-chev" data-toc-toggle="${esc(dId)}" aria-expanded="${dOpen}" title="展開或摺疊">${dOpen ? "▾" : "▸"}</button>
+              <button class="toc-btn" data-toc-unit="${esc(dId)}" data-toc-part-idx="${partIdx}">
+                ${esc(dNum)}${dHead ? ` · ${esc(dHead)}` : ""}
+              </button>
+            </div>
+            <div class="toc-children${dOpen ? "" : " collapsed"}" data-toc-children="${esc(dId)}">
+              ${divChildrenHtml}
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      return `
+        <div class="toc-group">
+          <div class="toc-row toc-part-row" data-toc-unit-row="${esc(pId)}">
+            <button class="toc-chev" data-toc-toggle="${esc(pId)}" aria-expanded="${pOpen}" title="展開或摺疊">${pOpen ? "▾" : "▸"}</button>
+            <button class="toc-btn" data-toc-part="${partIdx}" data-toc-part-id="${esc(pId)}">
+              ${esc(pNum)}${pHead ? ` · ${esc(pHead)}` : ""}${pRange ? `<span class="toc-range">(${esc(pRange)})</span>` : ""}
+            </button>
+          </div>
+          <div class="toc-children${pOpen ? "" : " collapsed"}" data-toc-children="${esc(pId)}">
+            ${childrenHtml}
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    tocBody.innerHTML = html;
+  }
+
+  let spyRaf = 0;
+  function updateScrollSpy(autoReveal = true) {
+    if (state.view !== "reader" || !state.currentCap) return;
+    const blocks = document.querySelectorAll("#reader-main .section-block[data-sec-id]");
+    if (!blocks.length) return;
+
+    const triggerY = 148;
+    let activeEl = blocks[0];
+    for (const el of blocks) {
+      const rect = el.getBoundingClientRect();
+      if (rect.top <= triggerY) {
+        activeEl = el;
+      } else {
+        break;
+      }
+    }
+
+    const secId = activeEl.dataset.secId || "";
+    const partId = activeEl.dataset.partId || "";
+    const divId = activeEl.dataset.divId || "";
+    const subdivId = activeEl.dataset.subdivId || "";
+    state.activeTocSecId = secId;
+
+    const tocBody = document.getElementById("toc-body");
+    if (!tocBody) return;
+
+    // Auto-expand active branch in DOM if requested (so user sees where they scrolled)
+    if (autoReveal) {
+      for (const uid of [partId, divId, subdivId]) {
+        if (!uid) continue;
+        if (!state.tocExpanded.has(uid)) {
+          state.tocExpanded.add(uid);
+          const chEl = tocBody.querySelector(`[data-toc-children="${CSS.escape(uid)}"]`);
+          const chev = tocBody.querySelector(`[data-toc-toggle="${CSS.escape(uid)}"]`);
+          if (chEl) chEl.classList.remove("collapsed");
+          if (chev) {
+            chev.textContent = "▾";
+            chev.setAttribute("aria-expanded", "true");
+          }
+        }
+      }
+    }
+
+    // Clear previous active highlights and apply fresh highlights to Section + ancestor Subdivision/Division/Part
+    tocBody.querySelectorAll(".is-active, .is-active-ancestor").forEach(el => {
+      el.classList.remove("is-active", "is-active-ancestor");
+    });
+
+    for (const uid of [partId, divId, subdivId]) {
+      if (!uid) continue;
+      const row = tocBody.querySelector(`[data-toc-unit-row="${CSS.escape(uid)}"]`);
+      if (row) row.classList.add("is-active-ancestor");
+    }
+
+    const secRow = secId ? tocBody.querySelector(`[data-toc-sec-row="${CSS.escape(secId)}"]`) : null;
+    if (secRow) {
+      secRow.classList.add("is-active");
+      if (autoReveal) {
+        const bodyRect = tocBody.getBoundingClientRect();
+        const rowRect = secRow.getBoundingClientRect();
+        if (rowRect.top < bodyRect.top + 16 || rowRect.bottom > bodyRect.bottom - 16) {
+          secRow.scrollIntoView({ block: "nearest" });
+        }
+      }
+    }
+  }
+
+  window.addEventListener("scroll", () => {
+    if (state.view !== "reader") return;
+    if (spyRaf) return;
+    spyRaf = requestAnimationFrame(() => {
+      spyRaf = 0;
+      updateScrollSpy(true);
+    });
+  }, { passive: true });
 
   function renderReader() {
     const cap = state.currentCap;
@@ -846,6 +1117,8 @@
     document.getElementById("view-index").classList.remove("hidden");
     document.getElementById("view-reader").classList.add("hidden");
     document.getElementById("back-to-index").classList.add("hidden");
+    const tocToggle = document.getElementById("toggle-toc-btn");
+    if (tocToggle) tocToggle.classList.add("hidden");
     renderIndex();
     window.scrollTo({ top: 0 });
   }
@@ -856,16 +1129,25 @@
       state.sidebarStack = [];
       state.sidebarSectionKey = nextSecKey;
     }
+    const isNewCap = state.currentCap !== cap;
     state.view = "reader";
     state.currentCap = cap;
     state.secSearch = "";
     state.focusTarget = secId
       ? { secId, tc: (focusInfo && focusInfo.tc) || "", en: (focusInfo && focusInfo.en) || "" }
       : null;
+    if (isNewCap) {
+      state.tocExpanded = new Set();
+      state.activeTocSecId = null;
+    }
 
     document.getElementById("view-index").classList.add("hidden");
-    document.getElementById("view-reader").classList.remove("hidden");
+    const readerLayout = document.getElementById("view-reader");
+    readerLayout.classList.remove("hidden");
+    readerLayout.classList.toggle("toc-hidden", state.tocHidden);
     document.getElementById("back-to-index").classList.remove("hidden");
+    const tocToggle = document.getElementById("toggle-toc-btn");
+    if (tocToggle) tocToggle.classList.remove("hidden");
     document.getElementById("lang-switch").classList.remove("hidden");
 
     if (FULL_CHAPTERS[cap]) {
@@ -875,8 +1157,16 @@
         const pid = entry.data.sections[secId].part;
         const pIdx = entry.data.parts.findIndex(p => p.id === pid);
         state.currentPartIdx = pIdx >= 0 ? pIdx : 0;
+        if (pid) state.tocExpanded.add(pid);
+        const did = entry.secToDiv.get(secId);
+        if (did) state.tocExpanded.add(did);
+        const sdid = entry.secToSubdiv.get(secId);
+        if (sdid) state.tocExpanded.add(sdid);
       } else {
         state.currentPartIdx = 0;
+        if (entry && entry.data.parts && entry.data.parts[0]) {
+          state.tocExpanded.add(entry.data.parts[0].id);
+        }
       }
     }
 
@@ -958,6 +1248,80 @@
   document.addEventListener("click", (e) => {
     if (e.target.closest("#home-btn") || e.target.closest("#back-to-index")) {
       return showIndex();
+    }
+
+    if (e.target.closest("#toggle-toc-btn")) {
+      state.tocHidden = !state.tocHidden;
+      const layout = document.getElementById("view-reader");
+      if (layout) layout.classList.toggle("toc-hidden", state.tocHidden);
+      return;
+    }
+
+    if (e.target.closest("#toc-collapse-all")) {
+      state.tocExpanded.clear();
+      return renderLeftToc(state.currentCap);
+    }
+
+    const tocToggleEl = e.target.closest("[data-toc-toggle]");
+    if (tocToggleEl) {
+      const uid = tocToggleEl.dataset.tocToggle;
+      if (state.tocExpanded.has(uid)) state.tocExpanded.delete(uid);
+      else state.tocExpanded.add(uid);
+      const chEl = document.querySelector(`#toc-body [data-toc-children="${CSS.escape(uid)}"]`);
+      const isOpen = state.tocExpanded.has(uid);
+      if (chEl) chEl.classList.toggle("collapsed", !isOpen);
+      tocToggleEl.textContent = isOpen ? "▾" : "▸";
+      tocToggleEl.setAttribute("aria-expanded", String(isOpen));
+      return;
+    }
+
+    const tocPartEl = e.target.closest("[data-toc-part]");
+    if (tocPartEl) {
+      const pIdx = Number(tocPartEl.dataset.tocPart);
+      const pId = tocPartEl.dataset.tocPartId;
+      if (pId) state.tocExpanded.add(pId);
+      state.currentPartIdx = pIdx;
+      state.secSearch = "";
+      state.sidebarStack = [];
+      state.sidebarSectionKey = null;
+      renderReader();
+      renderSidebar();
+      return window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    const tocUnitEl = e.target.closest("[data-toc-unit]");
+    if (tocUnitEl) {
+      const uid = tocUnitEl.dataset.tocUnit;
+      const pIdx = Number(tocUnitEl.dataset.tocPartIdx);
+      state.tocExpanded.add(uid);
+      if (state.currentPartIdx !== pIdx || state.secSearch) {
+        state.currentPartIdx = pIdx;
+        state.secSearch = "";
+        state.sidebarStack = [];
+        state.sidebarSectionKey = null;
+        renderReader();
+        renderSidebar();
+      }
+      const target = document.getElementById(`unit-${uid}`);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+
+    const tocSecEl = e.target.closest("[data-toc-sec]");
+    if (tocSecEl) {
+      const sid = tocSecEl.dataset.tocSec;
+      const pIdx = Number(tocSecEl.dataset.tocPartIdx);
+      if (state.currentPartIdx !== pIdx || state.secSearch) {
+        state.currentPartIdx = pIdx;
+        state.secSearch = "";
+        state.sidebarStack = [];
+        state.sidebarSectionKey = null;
+        renderReader();
+        renderSidebar();
+      }
+      const target = document.getElementById(`sec-${sid}`);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
     }
 
     const toggleSubsBtn = e.target.closest("[data-toggle-subs]");
