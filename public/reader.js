@@ -679,19 +679,46 @@
     }
 
     const ch = entry.data;
+    const isBilingual = state.lang === "both";
+    const renderUnitLabel = (numTc, headTc, numEn, headEn) => {
+      if (state.lang === "en") {
+        return `<span class="toc-code">${esc(numEn)}</span>${headEn ? `<span class="toc-text">${esc(headEn)}</span>` : ""}`;
+      }
+      if (state.lang === "tc") {
+        return `<span class="toc-code">${esc(numTc)}</span>${headTc ? `<span class="toc-text">${esc(headTc)}</span>` : ""}`;
+      }
+      const enSub = `${numEn || ""}${headEn ? ` · ${headEn}` : ""}`.trim();
+      return `
+        <span class="toc-stack">
+          <span class="toc-line-primary"><span class="toc-code">${esc(numTc)}</span>${headTc ? `<span class="toc-text">${esc(headTc)}</span>` : ""}</span>
+          ${enSub ? `<span class="toc-sub-en">${esc(enSub)}</span>` : ""}
+        </span>
+      `;
+    };
+
     const renderSecRow = (sid, partIdx) => {
       const s = ch.sections[sid];
       if (!s) return "";
       const n = s.num.replace(/\.$/, "");
       const numTxt = n === "全文" ? "全文" : (state.lang === "en" ? `s.${n}` : n);
-      const headTxt = state.lang === "en" ? s.heading_en : (s.heading_tc || s.heading_en);
-      const fullTip = n === "全文" ? headTxt : (state.lang === "en" ? `s. ${n} ${headTxt}` : `第 ${n} 條 ${headTxt}`);
+      const headTc = s.heading_tc || s.heading_en || "";
+      const headEn = s.heading_en || "";
+      const fullTip = n === "全文"
+        ? (isBilingual && headEn ? `${headTc} · ${headEn}` : (state.lang === "en" ? headEn : headTc))
+        : (state.lang === "en"
+            ? `s. ${n} ${headEn}`
+            : isBilingual && headEn
+              ? `第 ${n} 條 ${headTc} · ${headEn}`
+              : `第 ${n} 條 ${headTc}`);
       const isAct = state.activeTocSecId === sid;
+      const secBodyHtml = isBilingual
+        ? `<span class="toc-stack"><span class="toc-text">${esc(headTc)}</span>${headEn ? `<span class="toc-sub-en">${esc(headEn)}</span>` : ""}</span>`
+        : `<span class="toc-text">${esc(state.lang === "en" ? headEn : headTc)}</span>`;
       return `
         <div class="toc-row toc-sec-row${isAct ? " is-active" : ""}" data-toc-sec-row="${esc(sid)}">
           <button class="toc-btn" data-toc-sec="${esc(sid)}" data-toc-part-idx="${partIdx}" title="${esc(fullTip)}">
             <span class="toc-sec-num">${esc(numTxt)}</span>
-            <span class="toc-text">${esc(headTxt)}</span>
+            ${secBodyHtml}
           </button>
         </div>
       `;
@@ -703,7 +730,9 @@
       const pNum = state.lang === "en" ? part.num_en : part.num_tc;
       const pHead = state.lang === "en" ? part.heading_en : (part.heading_tc || part.heading_en);
       const pRange = formatSectionRange(part, ch.sections, state.lang === "en" ? "en" : "tc");
-      const pTip = `${pNum}${pHead ? ` · ${pHead}` : ""}${pRange ? ` (${pRange})` : ""}`;
+      const pTip = isBilingual
+        ? `${part.num_tc}${part.heading_tc ? ` · ${part.heading_tc}` : ""} / ${part.num_en}${part.heading_en ? ` · ${part.heading_en}` : ""}${pRange ? ` (${pRange})` : ""}`
+        : `${pNum}${pHead ? ` · ${pHead}` : ""}${pRange ? ` (${pRange})` : ""}`;
 
       const childrenHtml = nodes.map(node => {
         if (node.type === "section") {
@@ -716,7 +745,9 @@
         const dNum = state.lang === "en" ? dUnit.num_en : dUnit.num_tc;
         const dHead = state.lang === "en" ? dUnit.heading_en : (dUnit.heading_tc || dUnit.heading_en);
         const dRange = formatSectionRange(dUnit, ch.sections, state.lang === "en" ? "en" : "tc");
-        const dTip = `${dNum}${dHead ? ` · ${dHead}` : ""}${dRange ? ` (${dRange})` : ""}`;
+        const dTip = isBilingual
+          ? `${dUnit.num_tc}${dUnit.heading_tc ? ` · ${dUnit.heading_tc}` : ""} / ${dUnit.num_en}${dUnit.heading_en ? ` · ${dUnit.heading_en}` : ""}${dRange ? ` (${dRange})` : ""}`
+          : `${dNum}${dHead ? ` · ${dHead}` : ""}${dRange ? ` (${dRange})` : ""}`;
 
         const divChildrenHtml = node.children.map(child => {
           if (child.type === "section") {
@@ -729,14 +760,15 @@
           const sdNum = state.lang === "en" ? sdUnit.num_en : sdUnit.num_tc;
           const sdHead = state.lang === "en" ? sdUnit.heading_en : (sdUnit.heading_tc || sdUnit.heading_en);
           const sdRange = formatSectionRange(sdUnit, ch.sections, state.lang === "en" ? "en" : "tc");
-          const sdTip = `${sdNum}${sdHead ? ` · ${sdHead}` : ""}${sdRange ? ` (${sdRange})` : ""}`;
+          const sdTip = isBilingual
+            ? `${sdUnit.num_tc}${sdUnit.heading_tc ? ` · ${sdUnit.heading_tc}` : ""} / ${sdUnit.num_en}${sdUnit.heading_en ? ` · ${sdUnit.heading_en}` : ""}${sdRange ? ` (${sdRange})` : ""}`
+            : `${sdNum}${sdHead ? ` · ${sdHead}` : ""}${sdRange ? ` (${sdRange})` : ""}`;
           return `
             <div class="toc-group">
               <div class="toc-row toc-subdiv-row" data-toc-unit-row="${esc(sdId)}">
                 <button class="toc-chev" data-toc-toggle="${esc(sdId)}" aria-expanded="${sdOpen}" aria-label="展開或摺疊 ${esc(sdNum)}">${TOC_CHEV_SVG}</button>
                 <button class="toc-btn" data-toc-unit="${esc(sdId)}" data-toc-part-idx="${partIdx}" title="${esc(sdTip)}">
-                  <span class="toc-code">${esc(sdNum)}</span>
-                  ${sdHead ? `<span class="toc-text">${esc(sdHead)}</span>` : ""}
+                  ${renderUnitLabel(sdUnit.num_tc, sdUnit.heading_tc, sdUnit.num_en, sdUnit.heading_en)}
                 </button>
               </div>
               <div class="toc-children${sdOpen ? "" : " collapsed"}" data-toc-children="${esc(sdId)}">
@@ -751,8 +783,7 @@
             <div class="toc-row toc-div-row" data-toc-unit-row="${esc(dId)}">
               <button class="toc-chev" data-toc-toggle="${esc(dId)}" aria-expanded="${dOpen}" aria-label="展開或摺疊 ${esc(dNum)}">${TOC_CHEV_SVG}</button>
               <button class="toc-btn" data-toc-unit="${esc(dId)}" data-toc-part-idx="${partIdx}" title="${esc(dTip)}">
-                <span class="toc-code">${esc(dNum)}</span>
-                ${dHead ? `<span class="toc-text">${esc(dHead)}</span>` : ""}
+                ${renderUnitLabel(dUnit.num_tc, dUnit.heading_tc, dUnit.num_en, dUnit.heading_en)}
               </button>
             </div>
             <div class="toc-children${dOpen ? "" : " collapsed"}" data-toc-children="${esc(dId)}">
@@ -767,8 +798,7 @@
           <div class="toc-row toc-part-row" data-toc-unit-row="${esc(pId)}">
             <button class="toc-chev" data-toc-toggle="${esc(pId)}" aria-expanded="${pOpen}" aria-label="展開或摺疊 ${esc(pNum)}">${TOC_CHEV_SVG}</button>
             <button class="toc-btn" data-toc-part="${partIdx}" data-toc-part-id="${esc(pId)}" title="${esc(pTip)}">
-              <span class="toc-code">${esc(pNum)}</span>
-              ${pHead ? `<span class="toc-text">${esc(pHead)}</span>` : ""}
+              ${renderUnitLabel(part.num_tc, part.heading_tc, part.num_en, part.heading_en)}
             </button>
           </div>
           <div class="toc-children${pOpen ? "" : " collapsed"}" data-toc-children="${esc(pId)}">
@@ -923,6 +953,10 @@
     if (!panel || !resultsEl) return;
 
     panel.classList.toggle("collapsed", !state.searchPanelOpen);
+    if (!state.searchPanelOpen) {
+      panel.style.height = "";
+      panel.classList.remove("resized");
+    }
     if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(state.searchPanelOpen));
     if (titleEl) titleEl.textContent = state.lang === "en" ? "Search Ordinance" : "條例全文搜尋";
     if (inp) {
@@ -1767,6 +1801,39 @@
 
     const onUp = () => {
       resizer.classList.remove("dragging");
+      document.body.style.cursor = "";
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  });
+
+  // Vertical drag-to-resize splitter between Search Panel (top) and Definitions Panel (bottom)
+  document.addEventListener("pointerdown", (e) => {
+    const splitter = e.target.closest("#sidebar-split-resizer");
+    if (!splitter) return;
+    const pane = document.getElementById("right-pane");
+    const searchPanel = document.getElementById("sidebar-search-panel");
+    if (!pane || !searchPanel || searchPanel.classList.contains("collapsed")) return;
+
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = searchPanel.getBoundingClientRect().height;
+    const paneH = pane.getBoundingClientRect().height;
+    splitter.classList.add("dragging");
+    document.body.style.cursor = "ns-resize";
+
+    const onMove = (ev) => {
+      const maxH = Math.max(160, Math.round(paneH - 120));
+      const nextH = Math.max(88, Math.min(maxH, Math.round(startH + (ev.clientY - startY))));
+      searchPanel.classList.add("resized");
+      searchPanel.style.height = `${nextH}px`;
+    };
+
+    const onUp = () => {
+      splitter.classList.remove("dragging");
       document.body.style.cursor = "";
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);

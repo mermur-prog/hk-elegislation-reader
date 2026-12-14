@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="description" content="獨立開發的香港法例互動閱讀器，提供全港 3,174 章中英文條文、灰色虛線法定釋義側邊欄及交叉引用預覽。">
   <title>香港法例互動閱讀器 · Hong Kong e-Legislation Reader</title>
-  <link rel="stylesheet" href="reader.css?v=5">
+  <link rel="stylesheet" href="reader.css?v=6">
   <script defer src="catalogue-data.js"></script>
   <script defer src="titles.js"></script>
   <script defer src="chapters/manifest.js"></script>
-  <script defer src="reader.js?v=9"></script>
+  <script defer src="reader.js?v=10"></script>
 </head>
 <body>
   <header class="topbar">
@@ -97,6 +97,9 @@
           <div id="ord-search-results" class="ord-search-results hidden"></div>
         </div>
       </section>
+
+      <!-- Draggable Vertical Splitter between Search Panel and Definitions Panel -->
+      <div id="sidebar-split-resizer" class="sidebar-split-resizer" title="上下拖拉以調整搜尋區與釋義區比例" aria-label="調整搜尋區與釋義區上下比例"></div>
 
       <!-- Bottom Foldable Section: Definitions & Cross-References -->
       <section class="sidebar-defs-panel" id="sidebar-defs-panel" aria-label="釋義及交叉引用">
