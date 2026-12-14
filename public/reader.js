@@ -940,8 +940,8 @@
         <div class="en-title">${esc(titleEn)}</div>
       </div>
       <div class="notice-card">
-        <h3>本機目前尚未下載第 ${esc(cap)} 章完整官方原文</h3>
-        <p>現已載入完整官方原文嘅 6 大法例家族（共 99 章）：Cap. 1、Cap. 4、Cap. 57、Cap. 155、Cap. 571、Cap. 622 及全部附屬法例。第 ${esc(cap)} 章可先前往 <a href="${officialUrl}" target="_blank" rel="noopener">電子版香港法例官方原文 ↗</a>。</p>
+        <h3>暫時未能載入第 ${esc(cap)} 章全文</h3>
+        <p>請稍後重試，或前往 <a href="${officialUrl}" target="_blank" rel="noopener">電子版香港法例官方原文 ↗</a> 查閱。</p>
       </div>
     `;
   }
@@ -1239,12 +1239,19 @@
         }
 
         const canJump = FULL_CHAPTERS[def.cap] && def.sec_id;
+        // Include explicit Schedule label when a definition comes from a Schedule (e.g. Cap. 571 Sch. 1 s. 1)
+        const defEntry = chapterCache.get(def.cap);
+        const defSecObj = defEntry && def.sec_id && defEntry.data.sections && defEntry.data.sections[def.sec_id];
+        const defSchUnit = defSecObj && defSecObj.part && String(defSecObj.part).toLowerCase().startsWith("sch") && defEntry.data.units && defEntry.data.units[defSecObj.part];
+        const defLocLabel = defSchUnit
+          ? (state.lang === "en" ? `${defSchUnit.num_en} ${def.sec}` : `${defSchUnit.num_tc} ${def.sec}`)
+          : def.sec;
         return `
           <div class="def-card ${depthCls}" data-stack-idx="${idx}">
             <div class="def-card-head">
               <div class="def-term-title">${titleHtml}</div>
               <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
-                <span class="def-source-badge ${isCross || (def.scope && def.scope !== "ordinance") ? "cross" : ""}">Cap. ${esc(def.cap)} ${esc(def.sec)}${esc(scopeTag)}</span>
+                <span class="def-source-badge ${isCross || (def.scope && def.scope !== "ordinance") ? "cross" : ""}">Cap. ${esc(def.cap)} ${esc(defLocLabel)}${esc(scopeTag)}</span>
               </div>
             </div>
             ${wrapScroll(bodyInner, item)}
@@ -1253,7 +1260,7 @@
                 ? (item.depth === 0 ? "Root definition" : `Nested depth ${item.depth}`)
                 : (item.depth === 0 ? "根層釋義" : `第 ${item.depth} 層嵌套釋義`)}</span>
               <div>
-                ${canJump ? `<button class="mini-btn" data-open-cap="${esc(def.cap)}" data-open-sec="${esc(def.sec_id)}" data-focus-tc="${esc(def.tc || "")}" data-focus-en="${esc(def.en || "")}">${state.lang === "en" ? `Go to Cap. ${esc(def.cap)} ${esc(def.sec)}` : `跳至 Cap. ${esc(def.cap)} ${esc(def.sec)}`} →</button>` : ""}
+                ${canJump ? `<button class="mini-btn" data-open-cap="${esc(def.cap)}" data-open-sec="${esc(def.sec_id)}" data-focus-tc="${esc(def.tc || "")}" data-focus-en="${esc(def.en || "")}">${state.lang === "en" ? `Go to Cap. ${esc(def.cap)} ${esc(defLocLabel)}` : `跳至 Cap. ${esc(def.cap)} ${esc(defLocLabel)}`} →</button>` : ""}
                 <button class="mini-btn" data-remove-idx="${idx}">✕ ${state.lang === "en" ? "Close" : "關閉"}</button>
               </div>
             </div>
@@ -1483,9 +1490,14 @@
     }
   }
 
-  function openTerm(termId, fromSidebarIdx = null, sourceSectionKey = null, termCap = state.currentCap) {
-    if (!getDefinitionById(termId, termCap)) return;
+  async function openTerm(termId, fromSidebarIdx = null, sourceSectionKey = null, termCap = state.currentCap) {
+    const def = getDefinitionById(termId, termCap);
+    if (!def) return;
     state.defsPanelOpen = true;
+    // Lazily load the defining Ordinance (e.g. Cap. 1 or Principal Ordinance) so nested terms resolve in its true context!
+    if (def.cap && def.cap !== state.currentCap && FULL_CHAPTERS[def.cap] && !chapterCache.has(def.cap)) {
+      await ensureChapter(def.cap);
+    }
     if (fromSidebarIdx === null) {
       syncSidebarSectionScope(sourceSectionKey);
     }
@@ -1665,27 +1677,6 @@
       return renderSidebar();
     }
 
-    const curEntry = chapterCache.get(state.currentCap);
-    if (e.target.id === "prev-part" && state.currentPartIdx > 0) {
-      state.currentPartIdx--;
-      state.secSearch = "";
-      state.sidebarStack = [];
-      state.sidebarSectionKey = null;
-      renderReader();
-      renderSidebar();
-      return window.scrollTo({ top: 0 });
-    }
-
-    if (e.target.id === "next-part" && curEntry && state.currentPartIdx < curEntry.data.parts.length - 1) {
-      state.currentPartIdx++;
-      state.secSearch = "";
-      state.sidebarStack = [];
-      state.sidebarSectionKey = null;
-      renderReader();
-      renderSidebar();
-      return window.scrollTo({ top: 0 });
-    }
-
     if (e.target.id === "clear-sidebar") {
       state.sidebarStack = [];
       state.sidebarSectionKey = null;
@@ -1736,15 +1727,7 @@
   });
 
   document.addEventListener("change", (e) => {
-    if (e.target.id === "part-select") {
-      state.currentPartIdx = Number(e.target.value);
-      state.secSearch = "";
-      state.sidebarStack = [];
-      state.sidebarSectionKey = null;
-      renderReader();
-      renderSidebar();
-      window.scrollTo({ top: 0 });
-    } else if (e.target.id === "subleg-select" && e.target.value) {
+    if (e.target.id === "subleg-select" && e.target.value) {
       openChapter(e.target.value);
     }
   });
@@ -1774,6 +1757,15 @@
       } else if (e.key === "Escape") {
         e.target.value = "";
         runOrdinanceSearch("");
+      }
+      return;
+    }
+    // Keyboard accessibility for role="button" defined terms and cross-references
+    if (e.key === "Enter" || e.key === " ") {
+      const interactive = e.target && e.target.closest && e.target.closest("[data-term-id], [data-ref-key]");
+      if (interactive) {
+        e.preventDefault();
+        interactive.click();
       }
     }
   });
