@@ -491,8 +491,105 @@
     return lang === "en" ? `Sections ${n1}–${n2}` : `第 ${n1}–${n2} 條`;
   }
 
-  // ==================== VIEW 2: FULL-TEXT READER + SIDEBAR ====================
+  // ==================== VIEW 2: CONTINUOUS FULL-ORDINANCE READER + SIDEBAR ====================
+  let partObserver = null;
+
+  function renderPartSectionsHtml(entry, cap, partIdx) {
+    const ch = entry.data;
+    const part = (ch.parts || [])[partIdx];
+    if (!part) return "";
+    const gridClass = state.lang === "both" ? "sec-body-grid" : "sec-body-grid single";
+
+    const renderUnitBanner = (u, clsPrefix) => {
+      if (!u) return "";
+      const urTc = formatSectionRange(u, ch.sections, "tc");
+      const urEn = formatSectionRange(u, ch.sections, "en");
+      const numStr = state.lang === "en"
+        ? `${esc(u.num_en)}${urEn ? ` (${esc(urEn)})` : ""}`
+        : state.lang === "tc"
+          ? `${esc(u.num_tc)}${urTc ? `（${esc(urTc)}）` : ""}`
+          : `${esc(u.num_tc)}${urTc ? `（${esc(urTc)}）` : ""} · ${esc(u.num_en)}${urEn ? ` (${esc(urEn)})` : ""}`;
+      const titleStr = state.lang === "en"
+        ? esc(u.heading_en)
+        : state.lang === "tc"
+          ? esc(u.heading_tc)
+          : `${esc(u.heading_tc)}${u.heading_en ? ` <span style="font-weight:400;font-size:0.88em;color:var(--muted);">${esc(u.heading_en)}</span>` : ""}`;
+      return `
+        <div class="statute-${clsPrefix}-banner" id="unit-${esc(u.id)}" data-unit-id="${esc(u.id)}">
+          <div class="statute-${clsPrefix}-num">${numStr}</div>
+          ${u.heading_tc || u.heading_en ? `<div class="statute-${clsPrefix}-title">${titleStr}</div>` : ""}
+        </div>
+      `;
+    };
+
+    let lastDivId = "";
+    let lastSubdivId = "";
+    return (part.sections || []).map(sid => {
+      const sec = ch.sections[sid];
+      if (!sec) return "";
+      const divId = entry.secToDiv.get(sid) || "";
+      const subdivId = entry.secToSubdiv.get(sid) || "";
+      let unitBanners = "";
+      if (divId && divId !== lastDivId) {
+        unitBanners += renderUnitBanner(ch.units && ch.units[divId], "div");
+        lastDivId = divId;
+        lastSubdivId = "";
+      } else if (!divId) {
+        lastDivId = "";
+        lastSubdivId = "";
+      }
+      if (subdivId && subdivId !== lastSubdivId) {
+        unitBanners += renderUnitBanner(ch.units && ch.units[subdivId], "subdiv");
+        lastSubdivId = subdivId;
+      } else if (!subdivId) {
+        lastSubdivId = "";
+      }
+      const isSecFocus = state.focusTarget && state.focusTarget.secId === sec.id && !state.focusTarget.tc && !state.focusTarget.en;
+      const numClean = sec.num.replace(/\.$/, "");
+      const secNumLabel = numClean === "全文" ? "全文" : (state.lang === "en" ? `s. ${numClean}` : `第 ${numClean} 條`);
+      const isInactiveSec = sec.status === "repealed" || sec.status === "omitted";
+      const fmtTc = isInactiveSec ? esc : (l => formatChapterText(l, "tc", cap, null, sec.id));
+      const fmtEn = isInactiveSec ? esc : (l => formatChapterText(l, "en", cap, null, sec.id));
+      return `${unitBanners}
+        <article class="section-block ${isSecFocus ? "section-focus" : ""}" id="sec-${esc(sec.id)}" data-sec-id="${esc(sec.id)}" data-part-id="${esc(sec.part || "")}" data-div-id="${esc(divId)}" data-subdiv-id="${esc(subdivId)}">
+          <div class="section-head">
+            <span class="sec-num">${esc(secNumLabel)}</span>
+            <span class="sec-title">${state.lang === "en"
+              ? esc(sec.heading_en)
+              : state.lang === "tc"
+                ? esc(sec.heading_tc)
+                : `${esc(sec.heading_tc)}${sec.heading_en ? ` <span style="font-weight:500;color:var(--muted);">· ${esc(sec.heading_en)}</span>` : ""}`}</span>
+          </div>
+          <div class="${gridClass}">
+            ${state.lang !== "en" ? `<div class="sec-col tc">${renderClauseLines(sec.tc, "tc", cap, sec.id, fmtTc)}</div>` : ""}
+            ${state.lang !== "tc" ? `<div class="sec-col en">${renderClauseLines(sec.en, "en", cap, sec.id, fmtEn)}</div>` : ""}
+          </div>
+        </article>
+      `;
+    }).join("");
+  }
+
+  function ensurePartRendered(partIdx) {
+    if (!state.currentCap || !chapterCache.has(state.currentCap)) return;
+    const wrap = document.querySelector(`#reader-main [data-part-body="${partIdx}"]`);
+    if (!wrap || wrap.dataset.hydrated === "1") return;
+    const entry = chapterCache.get(state.currentCap);
+    wrap.innerHTML = renderPartSectionsHtml(entry, state.currentCap, partIdx);
+    wrap.dataset.hydrated = "1";
+  }
+
+  function syncActiveTermsDom() {
+    const activeIds = new Set(state.sidebarStack.filter(x => x.type === "term").map(x => x.id));
+    document.querySelectorAll("#reader-main [data-term-id]").forEach(el => {
+      el.classList.toggle("active-term", activeIds.has(el.dataset.termId));
+    });
+  }
+
   function renderFullOfficialChapter(main, cap) {
+    if (partObserver) {
+      partObserver.disconnect();
+      partObserver = null;
+    }
     const entry = chapterCache.get(cap);
     if (loadingChapters.has(cap) || !entry) {
       const rec = byCap.get(cap);
@@ -502,9 +599,10 @@
 
     const ch = entry.data;
     const parts = ch.parts || [];
-    const part = parts[state.currentPartIdx] || parts[0];
     const totalDefs = Object.keys(ch.definitions || {}).length;
-    const visibleSecIds = part ? part.sections : [];
+    const totalSecs = Object.keys(ch.sections || {}).length;
+    // Hydrate all parts immediately for normal ordinances; progressive hydration on scroll for giant (>140 sec) ordinances
+    const hydrateAllNow = totalSecs <= 140;
 
     const kindBadge = ch.kind === "S"
       ? `附屬法例（主體 Cap. ${ch.parent}）`
@@ -536,95 +634,53 @@
       </div>
     `;
 
-    const gridClass = state.lang === "both" ? "sec-body-grid" : "sec-body-grid single";
-    const rTc = part ? formatSectionRange(part, ch.sections, "tc") : "";
-    const rEn = part ? formatSectionRange(part, ch.sections, "en") : "";
-    const partBanner = part ? `
-      <div class="statute-part-banner">
-        <div class="statute-part-num">${state.lang === "en"
-          ? `${esc(part.num_en)}${rEn ? ` (${esc(rEn)})` : ""}`
-          : state.lang === "tc"
-            ? `${esc(part.num_tc)}${rTc ? `（${esc(rTc)}）` : ""}`
-            : `${esc(part.num_tc)}${rTc ? `（${esc(rTc)}）` : ""} · ${esc(part.num_en)}${rEn ? ` (${esc(rEn)})` : ""}`}</div>
-        ${part.heading_tc || part.heading_en ? `<div class="statute-part-title">${state.lang === "en"
-          ? esc(part.heading_en)
-          : state.lang === "tc"
-            ? esc(part.heading_tc)
-            : `${esc(part.heading_tc)} <span style="font-weight:400;font-size:15px;color:var(--muted);">${esc(part.heading_en)}</span>`}</div>` : ""}
-      </div>
-    ` : "";
-
-    const renderUnitBanner = (u, clsPrefix) => {
-      if (!u) return "";
-      const urTc = formatSectionRange(u, ch.sections, "tc");
-      const urEn = formatSectionRange(u, ch.sections, "en");
-      const numStr = state.lang === "en"
-        ? `${esc(u.num_en)}${urEn ? ` (${esc(urEn)})` : ""}`
-        : state.lang === "tc"
-          ? `${esc(u.num_tc)}${urTc ? `（${esc(urTc)}）` : ""}`
-          : `${esc(u.num_tc)}${urTc ? `（${esc(urTc)}）` : ""} · ${esc(u.num_en)}${urEn ? ` (${esc(urEn)})` : ""}`;
-      const titleStr = state.lang === "en"
-        ? esc(u.heading_en)
-        : state.lang === "tc"
-          ? esc(u.heading_tc)
-          : `${esc(u.heading_tc)}${u.heading_en ? ` <span style="font-weight:400;font-size:0.88em;color:var(--muted);">${esc(u.heading_en)}</span>` : ""}`;
-      return `
-        <div class="statute-${clsPrefix}-banner" id="unit-${esc(u.id)}" data-unit-id="${esc(u.id)}">
-          <div class="statute-${clsPrefix}-num">${numStr}</div>
-          ${u.heading_tc || u.heading_en ? `<div class="statute-${clsPrefix}-title">${titleStr}</div>` : ""}
+    const focusIdx = Math.max(0, Math.min(state.currentPartIdx || 0, parts.length - 1));
+    const partsHtml = parts.map((part, idx) => {
+      const rTc = formatSectionRange(part, ch.sections, "tc");
+      const rEn = formatSectionRange(part, ch.sections, "en");
+      const bannerHtml = `
+        <div class="statute-part-banner" id="unit-${esc(part.id)}" data-unit-id="${esc(part.id)}">
+          <div class="statute-part-num">${state.lang === "en"
+            ? `${esc(part.num_en)}${rEn ? ` (${esc(rEn)})` : ""}`
+            : state.lang === "tc"
+              ? `${esc(part.num_tc)}${rTc ? `（${esc(rTc)}）` : ""}`
+              : `${esc(part.num_tc)}${rTc ? `（${esc(rTc)}）` : ""} · ${esc(part.num_en)}${rEn ? ` (${esc(rEn)})` : ""}`}</div>
+          ${part.heading_tc || part.heading_en ? `<div class="statute-part-title">${state.lang === "en"
+            ? esc(part.heading_en)
+            : state.lang === "tc"
+              ? esc(part.heading_tc)
+              : `${esc(part.heading_tc)} <span style="font-weight:400;font-size:15px;color:var(--muted);">${esc(part.heading_en)}</span>`}</div>` : ""}
         </div>
       `;
-    };
+      const shouldHydrate = hydrateAllNow || Math.abs(idx - focusIdx) <= 1;
+      const bodyHtml = shouldHydrate
+        ? renderPartSectionsHtml(entry, cap, idx)
+        : `<div class="part-lazy-placeholder">${state.lang === "en" ? `Loading ${esc(part.num_en)}...` : `捲動至此自動載入 ${esc(part.num_tc)}...`}</div>`;
+      return `
+        <section class="statute-part-section" id="part-${esc(part.id)}" data-part-idx="${idx}" data-part-id="${esc(part.id)}">
+          ${bannerHtml}
+          <div class="part-sections-wrap" data-part-body="${idx}" data-hydrated="${shouldHydrate ? "1" : "0"}">${bodyHtml}</div>
+        </section>
+      `;
+    }).join("");
 
-    let lastDivId = "";
-    let lastSubdivId = "";
-    const sectionsHtml = visibleSecIds.length
-      ? `<div class="statute-sheet">${partBanner}${visibleSecIds.map(sid => {
-          const sec = ch.sections[sid];
-          if (!sec) return "";
-          const divId = entry.secToDiv.get(sid) || "";
-          const subdivId = entry.secToSubdiv.get(sid) || "";
-          let unitBanners = "";
-          if (divId && divId !== lastDivId) {
-            unitBanners += renderUnitBanner(ch.units && ch.units[divId], "div");
-            lastDivId = divId;
-            lastSubdivId = "";
-          } else if (!divId) {
-            lastDivId = "";
-            lastSubdivId = "";
-          }
-          if (subdivId && subdivId !== lastSubdivId) {
-            unitBanners += renderUnitBanner(ch.units && ch.units[subdivId], "subdiv");
-            lastSubdivId = subdivId;
-          } else if (!subdivId) {
-            lastSubdivId = "";
-          }
-          const isSecFocus = state.focusTarget && state.focusTarget.secId === sec.id && !state.focusTarget.tc && !state.focusTarget.en;
-          const numClean = sec.num.replace(/\.$/, "");
-          const secNumLabel = numClean === "全文" ? "全文" : (state.lang === "en" ? `s. ${numClean}` : `第 ${numClean} 條`);
-          const isInactiveSec = sec.status === "repealed" || sec.status === "omitted";
-          const fmtTc = isInactiveSec ? esc : (l => formatChapterText(l, "tc", cap, null, sec.id));
-          const fmtEn = isInactiveSec ? esc : (l => formatChapterText(l, "en", cap, null, sec.id));
-          return `${unitBanners}
-            <article class="section-block ${isSecFocus ? "section-focus" : ""}" id="sec-${esc(sec.id)}" data-sec-id="${esc(sec.id)}" data-part-id="${esc(sec.part || "")}" data-div-id="${esc(divId)}" data-subdiv-id="${esc(subdivId)}">
-              <div class="section-head">
-                <span class="sec-num">${esc(secNumLabel)}</span>
-                <span class="sec-title">${state.lang === "en"
-                  ? esc(sec.heading_en)
-                  : state.lang === "tc"
-                    ? esc(sec.heading_tc)
-                    : `${esc(sec.heading_tc)}${sec.heading_en ? ` <span style="font-weight:500;color:var(--muted);">· ${esc(sec.heading_en)}</span>` : ""}`}</span>
-              </div>
-              <div class="${gridClass}">
-                ${state.lang !== "en" ? `<div class="sec-col tc">${renderClauseLines(sec.tc, "tc", cap, sec.id, fmtTc)}</div>` : ""}
-                ${state.lang !== "tc" ? `<div class="sec-col en">${renderClauseLines(sec.en, "en", cap, sec.id, fmtEn)}</div>` : ""}
-              </div>
-            </article>
-          `;
-        }).join("")}</div>`
-      : `<div class="notice-card"><p>喺第 ${esc(cap)} 章搵唔到「${esc(state.secSearch)}」。</p></div>`;
+    main.innerHTML = headerHtml + `<div class="statute-sheet">${partsHtml}</div>`;
 
-    main.innerHTML = headerHtml + sectionsHtml;
+    if (!hydrateAllNow && "IntersectionObserver" in window) {
+      partObserver = new IntersectionObserver((entries) => {
+        for (const ev of entries) {
+          if (!ev.isIntersecting) continue;
+          const wrap = ev.target;
+          const pIdx = Number(wrap.dataset.partBody);
+          if (wrap.dataset.hydrated !== "1") {
+            ensurePartRendered(pIdx);
+            partObserver.unobserve(wrap);
+          }
+        }
+      }, { rootMargin: "1600px 0px" });
+      main.querySelectorAll('[data-part-body][data-hydrated="0"]').forEach(el => partObserver.observe(el));
+    }
+
     renderLeftToc(cap);
     requestAnimationFrame(() => updateScrollSpy(false));
   }
@@ -1081,6 +1137,8 @@
     state.ordSearchResults = results;
     state.searchPanelOpen = true;
     if (results.length > 0) {
+      state.currentPartIdx = results[0].partIdx;
+      renderReader();
       navigateSearchResult(0);
     } else {
       renderSearchPanel();
@@ -1096,10 +1154,8 @@
     state.ordSearchActiveIdx = nextIdx;
     const item = res[nextIdx];
 
-    if (state.currentPartIdx !== item.partIdx) {
-      state.currentPartIdx = item.partIdx;
-    }
-    renderReader();
+    state.currentPartIdx = item.partIdx;
+    ensurePartRendered(item.partIdx);
     renderSearchPanel();
 
     const secEl = document.getElementById(`sec-${item.secId}`);
@@ -1380,6 +1436,10 @@
   }
 
   function showIndex() {
+    if (partObserver) {
+      partObserver.disconnect();
+      partObserver = null;
+    }
     state.view = "index";
     document.getElementById("view-index").classList.remove("hidden");
     document.getElementById("view-reader").classList.add("hidden");
@@ -1495,7 +1555,7 @@
         depth: (parent ? parent.depth : 0) + 1,
       });
     }
-    renderReader();
+    syncActiveTermsDom();
     renderSidebar();
   }
 
@@ -1561,11 +1621,12 @@
         state.tocManualExpanded.add(pId);
       }
       state.currentPartIdx = pIdx;
-      state.sidebarStack = [];
-      state.sidebarSectionKey = null;
-      renderReader();
-      renderSidebar();
-      return window.scrollTo({ top: 0, behavior: "instant" });
+      ensurePartRendered(pIdx);
+      syncTocDomExpanded();
+      const target = document.getElementById(`part-${pId}`) || document.getElementById(`unit-${pId}`);
+      if (target) target.scrollIntoView({ behavior: "instant", block: "start" });
+      requestAnimationFrame(() => updateScrollSpy(false));
+      return;
     }
 
     const tocUnitEl = e.target.closest("[data-toc-unit]");
@@ -1574,15 +1635,9 @@
       const pIdx = Number(tocUnitEl.dataset.tocPartIdx);
       state.tocManualCollapsed.delete(uid);
       state.tocManualExpanded.add(uid);
-      if (state.currentPartIdx !== pIdx) {
-        state.currentPartIdx = pIdx;
-        state.sidebarStack = [];
-        state.sidebarSectionKey = null;
-        renderReader();
-        renderSidebar();
-      } else {
-        syncTocDomExpanded();
-      }
+      state.currentPartIdx = pIdx;
+      ensurePartRendered(pIdx);
+      syncTocDomExpanded();
       const target = document.getElementById(`unit-${uid}`);
       if (target) target.scrollIntoView({ behavior: "instant", block: "start" });
       requestAnimationFrame(() => updateScrollSpy(false));
@@ -1593,13 +1648,8 @@
     if (tocSecEl) {
       const sid = tocSecEl.dataset.tocSec;
       const pIdx = Number(tocSecEl.dataset.tocPartIdx);
-      if (state.currentPartIdx !== pIdx) {
-        state.currentPartIdx = pIdx;
-        state.sidebarStack = [];
-        state.sidebarSectionKey = null;
-        renderReader();
-        renderSidebar();
-      }
+      state.currentPartIdx = pIdx;
+      ensurePartRendered(pIdx);
       const target = document.getElementById(`sec-${sid}`);
       if (target) target.scrollIntoView({ behavior: "instant", block: "start" });
       requestAnimationFrame(() => updateScrollSpy(false));
@@ -1657,14 +1707,14 @@
     if (e.target.id === "clear-sidebar") {
       state.sidebarStack = [];
       state.sidebarSectionKey = null;
-      renderReader();
+      syncActiveTermsDom();
       return renderSidebar();
     }
 
     const removeBtn = e.target.closest("[data-remove-idx]");
     if (removeBtn) {
       state.sidebarStack.splice(Number(removeBtn.dataset.removeIdx), 1);
-      renderReader();
+      syncActiveTermsDom();
       return renderSidebar();
     }
 

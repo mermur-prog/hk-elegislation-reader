@@ -761,6 +761,21 @@ body {
   border-radius: var(--radius);
   padding: 8px 28px 28px;
 }
+.statute-part-section + .statute-part-section {
+  margin-top: 28px;
+  padding-top: 12px;
+  border-top: 2px solid var(--line);
+}
+.statute-part-banner {
+  scroll-margin-top: 66px;
+}
+.part-lazy-placeholder {
+  padding: 28px 12px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12.5px;
+  min-height: 220px;
+}
 
 .statute-part-banner {
   padding: 16px 0 12px;
